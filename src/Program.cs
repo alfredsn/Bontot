@@ -1,0 +1,153 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Threading;
+
+namespace Bontot
+{
+    internal static class Program
+    {
+        public const string Title = "Bontot";
+        public const string MsgSetSide = "Bontot.SetSide", MsgSettings = "Bontot.OpenSettings", MsgReload = "Bontot.Reload", MsgQuit = "Bontot.Quit";
+        /// <summary>File in Config.Dir: the next start opens the settings window (written before a mode-switch restart).</summary>
+        public const string ReopenFlag = "reopen-settings";
+        static Mutex mutex;
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            // Safety helpers that never load WPF.
+            if (args.Length == 2 && args[0] == "--watchdog") return Watchdog(args[1]);
+            if (args.Length == 1 && args[0] == "--restore-taskbar") { TaskbarCtl.Show(); return 0; }
+            if (args.Length == 2 && args[0] == "--position") return SetPosition(args[1]);
+            if (args.Length == 1 && args[0] == "--reload") return Post(MsgReload) ? 0 : 3;
+            if (args.Length == 1 && args[0] == "--quit") return Post(MsgQuit) ? 0 : 3;   // e.g. before replacing Bontot.exe
+            // admin mode helpers (see Elevation); 740 = "needs elevation"
+            if (args.Length >= 1 && args.Length <= 2 && args[0] == "--install-task")
+                return Elevation.IsElevated ? Elevation.InstallTask(args.Length == 2 ? args[1] : null) : 740;
+            if (args.Length == 1 && args[0] == "--uninstall-task") return Elevation.IsElevated ? Elevation.UninstallTask() : 740;
+            if (args.Length == 3 && args[0] == "--relaunch") return Elevation.RelaunchHelper(args[1], args[2]);
+
+            bool created;
+            try { mutex = new Mutex(true, "Local\\Bontot.Singleton", out created); }
+            catch (UnauthorizedAccessException) { created = false; }   // the running dock has admin rights
+            if (!created)
+            {
+                // Already running: a second start (double-click, --settings) opens the settings window.
+                return Post(MsgSettings) ? 0 : 1;
+            }
+            bool wantSettings = args.Length == 1 && args[0] == "--settings";
+            // Admin mode is on but this copy was started by hand without admin rights: start the task instead, so
+            // the dock keeps working over admin apps. Falls back to a normal start if the task can't run.
+            if (!Elevation.IsElevated && Elevation.TaskInstalled)
+            {
+                if (wantSettings) TryWrite(Path.Combine(Config.Dir, ReopenFlag));
+                mutex.ReleaseMutex();
+                mutex.Dispose();
+                mutex = null;
+                if (Elevation.RunTask()) return 0;
+                try { mutex = new Mutex(true, "Local\\Bontot.Singleton", out created); }
+                catch (UnauthorizedAccessException) { created = false; }
+                if (!created) return Post(MsgSettings) ? 0 : 1;
+            }
+            try { return RunApp(wantSettings); }
+            finally { TaskbarCtl.Show(); }
+        }
+
+        static void TryWrite(string file)
+        {
+            try { Directory.CreateDirectory(Path.GetDirectoryName(file)); File.WriteAllText(file, ""); }
+            catch (Exception ex) { Log(ex); }
+        }
+
+        /// <summary>Restores the Windows taskbar when the dock process ends for any reason (crash, kill, logoff).</summary>
+        static int Watchdog(string pidText)
+        {
+            int pid;
+            if (!int.TryParse(pidText, out pid)) return 2;
+            try { using (var p = Process.GetProcessById(pid)) p.WaitForExit(); }
+            catch (Exception) { }
+            TaskbarCtl.Show();
+            return 0;
+        }
+
+        /// <summary>Sends a registered message to the running dock; false when no dock is running.</summary>
+        static bool Post(string message, int wParam = 0)
+        {
+            IntPtr h = Native.FindWindow(null, Title);
+            if (h == IntPtr.Zero) return false;
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            Native.AllowSetForegroundWindow(pid);   // the dock may bring its settings window to the front
+            Native.PostMessage(h, Native.RegisterWindowMessage(message), new IntPtr(wParam), IntPtr.Zero);
+            return true;
+        }
+
+        /// <summary>Bontot.exe --position left|right|top|bottom : moves the running dock (or saves it for next start).</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static int SetPosition(string value)
+        {
+            Side s;
+            if (!Config.TryParseSide(value, out s)) return 2;
+            if (Post(MsgSetSide, (int)s)) return 0;
+            Config.Load();
+            Config.Position = s;
+            Config.SaveSettings();
+            return 0;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static int RunApp(bool openSettings)
+        {
+            StartWatchdog();
+            var app = new System.Windows.Application();
+            app.ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
+            app.DispatcherUnhandledException += (s, e) => { Log(e.Exception); e.Handled = true; };
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => { Log(e.ExceptionObject as Exception); TaskbarCtl.Show(); };
+            app.Exit += (s, e) => TaskbarCtl.Show();
+            Config.Load();
+            Glyphs.Accent = Config.Accent;
+            Theme.Apply(Config.Accent);
+            if (Config.FirstRun || Config.Migrated) Config.Autostart = true;   // also replaces the old "IslandDock" Run entry
+            if (Elevation.IsElevated && Elevation.TaskInstalledCached) Config.SetRunValue(false);   // never two autostarts
+            string flag = Path.Combine(Config.Dir, ReopenFlag);
+            if (File.Exists(flag))
+            {
+                try { File.Delete(flag); } catch (Exception ex) { Log(ex); }
+                openSettings = true;
+            }
+            var dock = new DockWindow();
+            dock.Show();
+            if (openSettings) dock.OpenSettings();
+            return app.Run();
+        }
+
+        static void StartWatchdog()
+        {
+            try
+            {
+                var me = Process.GetCurrentProcess();
+                var psi = new ProcessStartInfo(me.MainModule.FileName, "--watchdog " + me.Id);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex) { Log(ex); }
+        }
+
+        internal static void Log(Exception ex) { if (ex != null) Log(ex.ToString()); }
+
+        internal static void Log(string msg)
+        {
+            try
+            {
+                Directory.CreateDirectory(Config.Dir);
+                string file = Path.Combine(Config.Dir, "error.log");
+                if (File.Exists(file) && new FileInfo(file).Length > 512 * 1024) File.Delete(file);
+                File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
+            }
+            catch (Exception) { }
+        }
+    }
+}
