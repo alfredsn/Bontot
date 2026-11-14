@@ -383,6 +383,7 @@ namespace Bontot
             reset.Click += delegate
             {
                 Config.Defaults();
+                ExplorerMenu.Apply(Config.ExplorerMenu);
                 dock.ApplyWinKeys();
                 dock.ApplyTaskbarNow();
                 Rebuild();
@@ -665,6 +666,9 @@ namespace Bontot
             BuildAdmin(card);
             ToggleRow(card, "taskbar", "Show the Windows taskbar too", "Off hides it; Start, search and quick settings still open from the dock",
                 () => Config.ShowNativeTaskbar, v => { Config.ShowNativeTaskbar = v; dock.ApplyTaskbarNow(); SaveSoon(); });
+            ToggleRow(card, "explorermenu", "“Pin to " + Program.Title + "” in File Explorer",
+                "Right-click an app or a shortcut (Windows 11: under “Show more options”)",
+                () => Config.ExplorerMenu, v => { Config.ExplorerMenu = v; ExplorerMenu.Apply(v); SaveSoon(); });
             card.Children.Add(new Border { Height = 8 });
             SliderRow(card, "jump", "Recent items per app menu", 0, 15, 1, () => Config.JumpItems, v => { Config.JumpItems = (int)v; SaveSoon(); },
                 v => v <= 0 ? "off" : v.ToString("0", Inv));
@@ -804,7 +808,7 @@ namespace Bontot
             };
             card.Children.Add(new TextBlock
             {
-                Text = "Tip: right-click a running app in the dock and choose “Pin to dock”.",
+                Text = "Tip: drag an app along the dock to move it. Right-click a running app in the dock, or an app or shortcut in File Explorer, and choose “Pin to " + Program.Title + "”.",
                 Foreground = Dim(), FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0)
             });
             readers["pins"] = FillPins;
@@ -861,29 +865,20 @@ namespace Bontot
                 CheckFileExists = true
             };
             if (dlg.ShowDialog(this) != true) return;
-            string file = dlg.FileName, exe = file;
-            try
+            string error;
+            Pin p = Pin.FromFile(dlg.FileName, out error);
+            if (p == null)
             {
-                if (file.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) exe = JumpList.ResolveShortcut(file) ?? "";
-            }
-            catch (Exception ex) { Program.Log(ex); exe = ""; }
-            if (string.IsNullOrEmpty(exe) || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            {
-                MessageBox.Show(this, "That shortcut doesn't point to a program (.exe). Store apps: right-click them in the dock while they run and choose “Pin to dock”.",
-                    Program.Title, MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, error, Program.Title, MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-            var p = new Pin
+            int index;
+            if (Config.AddPin(p, out index))
             {
-                Name = ShellInfo.FriendlyName(exe, Path.GetFileNameWithoutExtension(file)),
-                Match = Path.GetFileName(exe),
-                Launch = file
-            };
-            foreach (var x in Config.Pins) if (x.Key == p.Key) { pinList.SelectedIndex = Config.Pins.IndexOf(x); return; }
-            Config.Pins.Add(p);
-            dock.PinsChanged();
-            FillPins();
-            pinList.SelectedIndex = Config.Pins.Count - 1;
+                dock.PinsChanged();
+                FillPins();
+            }
+            pinList.SelectedIndex = index;
         }
 
         // ---------- applying ----------
@@ -902,11 +897,7 @@ namespace Bontot
 
         static void Open(string target)
         {
-            try
-            {
-                Elevation.Start(target, null, null);
-            }
-            catch (Exception ex) { Program.Log(ex); }
+            Launcher.Start(target, null, null, delegate(Exception error) { if (error != null) Program.Log(error); });
         }
     }
 }

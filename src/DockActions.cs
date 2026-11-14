@@ -31,8 +31,14 @@ namespace Bontot
         {
             int i = HitTile();
             if (i < 0) return;
-            pressed = i;
-            tiles[i].PressTarget = 0.88;
+            CancelPress();
+            POINT p;
+            Native.GetCursorPos(out p);
+            double v;
+            ToDock(p, out pressU, out v);
+            pressTile = tiles[i];
+            pressFixed = false;
+            pressTile.PressTarget = 0.88;
             stage.CaptureMouse();
             StartAnim();
             e.Handled = true;
@@ -40,19 +46,54 @@ namespace Bontot
 
         void OnLeftUp(object sender, MouseButtonEventArgs e)
         {
-            if (pressed < 0) return;
-            int i = pressed;
-            pressed = -1;
-            stage.ReleaseMouseCapture();
-            if (i >= tiles.Count) return;
-            tiles[i].PressTarget = 1;
-            StartAnim();
+            Tile t = pressTile;
+            if (t == null) return;
             e.Handled = true;
-            if (HitTile() == i) Primary(tiles[i], true);
+            bool click;
+            if (dragTile != null)
+            {
+                // a drag is not a click, unless the tile never left its place (an unsteady click on a touchpad)
+                POINT p;
+                Native.GetCursorPos(out p);
+                double u, v;
+                ToDock(p, out u, out v);
+                click = tiles.IndexOf(t) == dragFrom && Math.Abs(u - pressU) <= S * 0.5;
+                EndDrag(true);
+            }
+            else
+            {
+                pressTile = null;
+                stage.ReleaseMouseCapture();
+                t.PressTarget = 1;
+                StartAnim();
+                int i = HitTile();
+                click = i >= 0 && tiles[i] == t;
+            }
+            if (!click) return;
+            // Like the taskbar: the second click of a double-click does nothing. Otherwise it would minimise the
+            // window the first click just brought up, or start the app twice.
+            DateTime now = DateTime.UtcNow;
+            if (t == lastClickTile && (now - lastClickAt).TotalMilliseconds < Native.GetDoubleClickTime()) return;
+            lastClickTile = t;
+            lastClickAt = now;
+            Primary(t, true);
+        }
+
+        /// <summary>Drops a press or drag without acting on it (capture lost, tiles rebuilt, dock moved).</summary>
+        void CancelPress()
+        {
+            if (dragTile != null) { EndDrag(false); return; }
+            Tile t = pressTile;
+            if (t == null) return;
+            pressTile = null;
+            t.PressTarget = 1;
+            if (stage.IsMouseCaptured) stage.ReleaseMouseCapture();
+            StartAnim();
         }
 
         void OnRightUp(object sender, MouseButtonEventArgs e)
         {
+            if (pressTile != null) return;
             int i = HitTile();
             if (i < 0) return;
             e.Handled = true;
@@ -61,11 +102,141 @@ namespace Bontot
 
         void OnMiddleUp(object sender, MouseButtonEventArgs e)
         {
-            if (e.ChangedButton != MouseButton.Middle) return;
+            if (e.ChangedButton != MouseButton.Middle || pressTile != null) return;
             int i = HitTile();
             if (i < 0 || tiles[i].Key == null) return;
             e.Handled = true;
             Launch(tiles[i], null);
+        }
+
+        // ---------- drag an app along the dock to reorder it ----------
+
+        static bool CanPin(Tile t)
+        {
+            return t.Kind == "app" && t.Pin == null && t.Key != null && !t.Key.StartsWith("pid:") && !string.IsNullOrEmpty(t.LaunchPath);
+        }
+
+        /// <summary>Where a dragged app may go (indexes in <see cref="tiles"/>). Pinned apps stay among the pins.
+        /// A running app that is not pinned may move among the running apps, or in front of a pin, which pins it there.</summary>
+        bool DragRange(Tile t, out int lo, out int hi)
+        {
+            lo = hi = -1;
+            if (t.Kind != "app") return false;
+            int first = -1, last = -1, pins = 0;
+            for (int i = 0; i < tiles.Count; i++)
+            {
+                if (tiles[i].Kind != "app") continue;
+                if (first < 0) first = i;
+                last = i;
+                if (tiles[i].Pin != null) pins++;
+            }
+            if (first < 0) return false;
+            if (t.Pin != null) { lo = first; hi = first + pins - 1; }
+            else { lo = CanPin(t) ? first : first + pins; hi = last; }
+            return hi > lo;
+        }
+
+        void BeginDrag(double pu)
+        {
+            Tile t = pressTile;
+            int lo, hi;
+            if (t == null || !DragRange(t, out lo, out hi)) { pressFixed = true; return; }
+            dragTile = t;
+            dragFrom = tiles.IndexOf(t);
+            dragLo = lo;
+            dragHi = hi;
+            dragGrab = pu - t.Cu;
+            dragU = t.Cu;
+            t.Off = 0;
+            t.PressTarget = 1.1;             // picked up: a little bigger, lifted off the dock
+            Panel.SetZIndex(t.Root, 15);
+            hintUntil = DateTime.MinValue;
+        }
+
+        /// <summary>Follows the pointer; the other apps make room as the dragged one moves over them.</summary>
+        void DragMove(double pu)
+        {
+            Tile t = dragTile;
+            int i = tiles.IndexOf(t);
+            if (i < 0) { EndDrag(false); return; }
+            double c = pu - dragGrab;
+            // A neighbour gives way once the dragged app is a little past the halfway point between the two places.
+            // The same margin on the way back keeps them from flipping to and fro at the boundary.
+            int j = i;
+            while (j > dragLo && c < tiles[j - 1].Rest + (tiles[j].Rest - tiles[j - 1].Rest) * 0.38) j--;
+            while (j < dragHi && c > tiles[j].Rest + (tiles[j + 1].Rest - tiles[j].Rest) * 0.62) j++;
+            if (j != i)
+            {
+                var old = SnapshotCu();
+                tiles.RemoveAt(i);
+                tiles.Insert(j, t);
+                RestLayout();
+                Glide(old);
+            }
+            dragU = Clamp(c, tiles[dragLo].Rest - S * 0.4, tiles[dragHi].Rest + S * 0.4);
+        }
+
+        /// <summary>Drop (commit) or put the app back where it was (Esc, lost capture).</summary>
+        void EndDrag(bool commit)
+        {
+            Tile t = dragTile;
+            if (t == null) return;
+            dragTile = null;
+            pressTile = null;
+            if (stage.IsMouseCaptured) stage.ReleaseMouseCapture();
+            t.PressTarget = 1;
+            Panel.SetZIndex(t.Root, 10);
+            int i = tiles.IndexOf(t);
+            if (i < 0) { StartAnim(); return; }
+            var old = SnapshotCu();          // the dragged tile glides from where it was dropped into its slot
+            if (!commit && i != dragFrom && dragFrom >= 0 && dragFrom < tiles.Count)
+            {
+                tiles.RemoveAt(i);
+                tiles.Insert(dragFrom, t);
+                i = dragFrom;
+            }
+            RestLayout();
+            Glide(old);
+            StartAnim();
+            if (commit && i != dragFrom)
+            {
+                try { CommitOrder(t); }
+                catch (Exception ex) { Program.Log(ex); tileSig = null; Refresh(true); }
+            }
+        }
+
+        /// <summary>Writes the order shown in the dock back to the pins (saved) or to the running apps.</summary>
+        void CommitOrder(Tile t)
+        {
+            int before = 0, pinsBefore = 0;
+            foreach (var x in tiles)
+            {
+                if (x == t) break;
+                if (x.Kind != "app") continue;
+                before++;
+                if (x.Pin != null) pinsBefore++;
+            }
+            if (t.Pin != null)
+            {
+                Pin p = t.Pin;
+                Config.Pins.Remove(p);
+                Config.Pins.Insert(Math.Min(pinsBefore, Config.Pins.Count), p);
+                PinsChanged();
+                if (settings != null) settings.SyncFromConfig();
+            }
+            else if (before < Config.Pins.Count)
+            {
+                // dropped in front of a pinned app: it stays there, so it becomes a pin
+                PinTile(t, pinsBefore);
+                ShowHint(t.Name, "Pinned to " + Program.Title, 2400, tiles.IndexOf(t));
+            }
+            else
+            {
+                runningOrder.Clear();
+                foreach (var x in tiles) if (x.Kind == "app" && x.Pin == null && x.Key != null) runningOrder.Add(x.Key);
+                tileSig = null;
+                Refresh(true);
+            }
         }
 
         void Primary(Tile t, bool mouse)
@@ -84,7 +255,13 @@ namespace Bontot
         /// rotate through windows when the app has several.</summary>
         void AppClick(Tile t)
         {
-            if (t.Windows.Count == 0) { Launch(t, null); return; }
+            // never act on a stale window list (a window closed a moment ago would swallow the click)
+            t.Windows.RemoveAll(w => !Native.IsWindow(w.Hwnd) || !Native.IsWindowVisible(w.Hwnd));
+            if (t.Windows.Count == 0)
+            {
+                if (!JustLaunched(t)) Launch(t, null);   // it is already on its way: don't start it twice
+                return;
+            }
             IntPtr fg = Native.GetForegroundWindow();
             IntPtr root = fg == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(fg, Native.GA_ROOTOWNER);
             bool groupActive = false;
@@ -121,8 +298,12 @@ namespace Bontot
             catch (Exception ex) { Program.Log(ex); }
         }
 
+        /// <summary>The app was started a moment ago and has not shown its window yet.</summary>
+        static bool JustLaunched(Tile t) { return t.Launching && (DateTime.UtcNow - t.LaunchAt).TotalSeconds < 3; }
+
         void KeyLaunch(Tile t)
         {
+            if (JustLaunched(t)) return;
             TakeForeground();
             Launch(t, null);
             if (t.Launching && !fullscreen)
@@ -163,36 +344,102 @@ namespace Bontot
         void Launch(Tile t, string target)
         {
             if (target == null) target = LaunchTargetOf(t);
-            if (ShellOpen(target, t) && t.Key != null)
-            {
-                t.Launching = true;
-                t.LaunchAt = DateTime.UtcNow;
-                t.LaunchCount = t.Windows.Count;
-                StartAnim();
-            }
+            Open(target, null, null, t, t.Key != null ? t : null);
         }
 
-        bool ShellOpen(string target, Tile t)
+        void ShellOpen(string target, Tile t) { Open(target, null, null, t, null); }
+
+        /// <summary>Opens a file, folder, app, URI or shell: item without blocking the dock: the work happens on a
+        /// background thread (see <see cref="Launcher"/>), never with admin rights, even in admin mode.
+        /// <paramref name="t"/> names the item in messages; <paramref name="track"/> is the tile that should get a
+        /// new window from this (its icon hops until the window is there, and the window is brought to the front).</summary>
+        void Open(string file, string args, string dir, Tile t, Tile track, string label = null)
         {
-            string name = t != null ? t.Name : target;
-            int idx = t != null ? tiles.IndexOf(t) : -1;
-            if (string.IsNullOrEmpty(target))
+            string name = label ?? (t != null ? t.Name : file);
+            if (string.IsNullOrEmpty(file))
             {
-                ShowHint(name, "Don't know how to open this app", 3000, idx);
-                return false;
+                ShowHint(name, "Don't know how to open this app", 3000, t != null ? tiles.IndexOf(t) : -1);
+                return;
             }
+            // While this click or shortcut still gives the dock the right to: let the app that answers
+            // (often one that is already running, like Edge) bring its window to the front.
+            Native.AllowSetForegroundWindow(Native.ASFW_ANY);
+            if (track != null) Track(track);
+            Launcher.Start(file, args, dir, delegate(Exception error)
+            {
+                if (error == null) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    Program.Log("Open '" + file + "': " + error.Message);
+                    if (track != null) track.Launching = false;
+                    SettleFocus();
+                    if (!fullscreen) Reveal();
+                    ShowHint("Couldn't open " + name, error.Message, 4500, t != null ? tiles.IndexOf(t) : -1);
+                }));
+            });
+        }
+
+        // ---------- following a launch until its window is in front ----------
+
+        const double LaunchWait = 12, RelaunchWait = 4;   // seconds a new app / an already running app gets to show a window
+
+        /// <summary>Remembers what was on screen when the launch began, then polls quickly (also while the dock is
+        /// hidden) until the app shows a new window.</summary>
+        void Track(Tile t)
+        {
+            IntPtr fg = Native.GetForegroundWindow();
+            t.LaunchSeen = new HashSet<IntPtr>();
+            foreach (var w in Tracker.Enumerate()) t.LaunchSeen.Add(w.Hwnd);
+            t.LaunchHad = t.Windows.Count > 0;
+            t.LaunchFg = fg == hwnd ? focusReturn : fg;
+            t.LaunchAt = DateTime.UtcNow;
+            t.Launching = true;
+            launchTimer.Start();
+            StartAnim();
+        }
+
+        void LaunchTick()
+        {
             try
             {
-                string dir = File.Exists(target) ? Path.GetDirectoryName(target) : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                Native.AllowSetForegroundWindow(Native.ASFW_ANY);   // lets a running app (e.g. Edge) bring its new window to the front
-                return Elevation.Start(target, null, dir);           // never with admin rights, even in admin mode
+                if (!AnyLaunching()) { launchTimer.Stop(); SettleFocus(); return; }
+                SyncTiles(Tracker.Enumerate(), Native.GetForegroundWindow());
+                if (!AnyLaunching()) { launchTimer.Stop(); SettleFocus(); }
             }
-            catch (Exception ex)
+            catch (Exception ex) { Program.Log(ex); }
+        }
+
+        /// <summary>Called from SyncTiles for a tile that is waiting for its app. <paramref name="fg"/>/<paramref name="root"/>:
+        /// the foreground window and its owner, <paramref name="wins"/>: every task window right now.</summary>
+        void FollowLaunch(Tile t, List<WinInfo> wins, IntPtr fg, IntPtr root)
+        {
+            WinInfo fresh = null;
+            foreach (var w in t.Windows) if (!t.LaunchSeen.Contains(w.Hwnd)) { fresh = w; break; }
+            if (fresh != null)
             {
-                Program.Log("Open '" + target + "': " + ex.Message);
-                ShowHint("Couldn't open " + name, ex.Message, 4000, idx);
-                return false;
+                t.Launching = false;
+                bool inFront = false;
+                foreach (var w in t.Windows) if (w.Hwnd == fg || w.Hwnd == root) { inFront = true; break; }
+                // Windows does not always let a freshly started app take the foreground; with the taskbar hidden it would
+                // open unseen behind the current window. Bring it up, unless the user has moved on to something else.
+                bool waiting = fg == IntPtr.Zero || fg == hwnd || fg == t.LaunchFg || root == t.LaunchFg;
+                if (!inFront && waiting && !menuOpen && !kbMode)
+                {
+                    focusReturn = IntPtr.Zero;
+                    WindowCtl.Activate(fresh.Hwnd);
+                }
+                return;
             }
+            double waited = (DateTime.UtcNow - t.LaunchAt).TotalSeconds;
+            // An app that was already open may answer by focusing its old window, or the pin may name another exe than
+            // the one that owns the window: a window that came to the front since the launch counts as the answer.
+            bool answered = false;
+            if (waited > 0.3 && fg != IntPtr.Zero && fg != hwnd && fg != t.LaunchFg && root != t.LaunchFg)
+            {
+                if (t.Active) answered = true;
+                else foreach (var w in wins) if ((w.Hwnd == fg || w.Hwnd == root) && !t.LaunchSeen.Contains(w.Hwnd)) { answered = true; break; }
+            }
+            if (answered || waited > (t.LaunchHad ? RelaunchWait : LaunchWait)) t.Launching = false;
         }
 
         // ---------- context menus ----------
@@ -297,8 +544,8 @@ namespace Bontot
             Item(m, n > 0 ? "New window" : "Open " + t.Name, keyHint, delegate { Launch(t, null); });
             if (t.Kind == "app")
             {
-                if (t.Pin != null) Item(m, "Unpin from dock", null, delegate { Unpin(t); });
-                else if (!string.IsNullOrEmpty(t.LaunchPath)) Item(m, "Pin to dock", null, delegate { PinTile(t); });
+                if (t.Pin != null) Item(m, "Unpin from " + Program.Title, null, delegate { Unpin(t); });
+                else if (CanPin(t)) Item(m, "Pin to " + Program.Title, null, delegate { PinTile(t, -1); });
             }
             if (n > 0)
             {
@@ -398,15 +645,7 @@ namespace Bontot
                     dir = Environment.ExpandEnvironmentVariables(it.WorkDir ?? "");
                     if (dir.Length == 0 || !Directory.Exists(dir)) dir = File.Exists(file) ? Path.GetDirectoryName(file) : null;
                 }
-                Native.AllowSetForegroundWindow(Native.ASFW_ANY);
-                Elevation.Start(file, args, dir);
-                if (t.Key != null)
-                {
-                    t.Launching = true;
-                    t.LaunchAt = DateTime.UtcNow;
-                    t.LaunchCount = t.Windows.Count;
-                    StartAnim();
-                }
+                Open(file, args, dir, t, t.Key != null ? t : null, Shorten(it.Title, 30));
             }
             catch (Exception ex)
             {
@@ -489,10 +728,12 @@ namespace Bontot
             Item(m, "Power & battery settings", null, delegate { ShellOpen("ms-settings:powersleep", null); });
         }
 
-        void PinTile(Tile t)
+        /// <summary>Pins a running app at <paramref name="at"/> in the pin list (-1 = after the last pin).</summary>
+        void PinTile(Tile t, int at)
         {
-            var p = new Pin { Name = t.Name, Match = t.Key.StartsWith("exe:") ? t.Key.Substring(4) : t.Key, Launch = t.LaunchPath };
-            Config.Pins.Add(p);
+            var p = new Pin { Name = (t.Name ?? "App").Replace('|', ' '), Match = t.Key.StartsWith("exe:") ? t.Key.Substring(4) : t.Key, Launch = t.LaunchPath };
+            int index;
+            Config.AddPin(p, out index, at);
             PinsChanged();
             if (settings != null) settings.SyncFromConfig();
         }

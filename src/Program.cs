@@ -10,6 +10,8 @@ namespace Bontot
     {
         public const string Title = "Bontot";
         public const string MsgSetSide = "Bontot.SetSide", MsgSettings = "Bontot.OpenSettings", MsgReload = "Bontot.Reload", MsgQuit = "Bontot.Quit";
+        /// <summary>pins.txt changed on disk: wParam = index of the pin to point at, lParam = 1 when it is new.</summary>
+        public const string MsgPins = "Bontot.Pins";
         /// <summary>File in Config.Dir: the next start opens the settings window (written before a mode-switch restart).</summary>
         public const string ReopenFlag = "reopen-settings";
         static Mutex mutex;
@@ -23,6 +25,7 @@ namespace Bontot
             if (args.Length == 2 && args[0] == "--position") return SetPosition(args[1]);
             if (args.Length == 1 && args[0] == "--reload") return Post(MsgReload) ? 0 : 3;
             if (args.Length == 1 && args[0] == "--quit") return Post(MsgQuit) ? 0 : 3;   // e.g. before replacing Bontot.exe
+            if (args.Length == 2 && args[0] == "--pin") return PinFile(args[1]);         // "Pin to Bontot" in File Explorer
             // admin mode helpers (see Elevation); 740 = "needs elevation"
             if (args.Length >= 1 && args.Length <= 2 && args[0] == "--install-task")
                 return Elevation.IsElevated ? Elevation.InstallTask(args.Length == 2 ? args[1] : null) : 740;
@@ -73,15 +76,53 @@ namespace Bontot
         }
 
         /// <summary>Sends a registered message to the running dock; false when no dock is running.</summary>
-        static bool Post(string message, int wParam = 0)
+        static bool Post(string message, int wParam = 0, int lParam = 0)
         {
             IntPtr h = Native.FindWindow(null, Title);
             if (h == IntPtr.Zero) return false;
             uint pid;
             Native.GetWindowThreadProcessId(h, out pid);
             Native.AllowSetForegroundWindow(pid);   // the dock may bring its settings window to the front
-            Native.PostMessage(h, Native.RegisterWindowMessage(message), new IntPtr(wParam), IntPtr.Zero);
+            Native.PostMessage(h, Native.RegisterWindowMessage(message), new IntPtr(wParam), new IntPtr(lParam));
             return true;
+        }
+
+        /// <summary>Bontot.exe --pin &lt;app.exe or shortcut.lnk&gt; : adds a pin and shows it in the running dock.
+        /// The pin goes into pins.txt (the same file hand edits use) and the dock is only told to re-read it, so
+        /// an admin-mode dock never has to accept data from a normal-rights process.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static int PinFile(string file)
+        {
+            string error;
+            Pin pin = Pin.FromFile(file, out error);
+            if (pin == null)
+            {
+                Native.MessageBox(IntPtr.Zero, error, Title, Native.MB_ICONINFORMATION | Native.MB_SETFOREGROUND);
+                return 2;
+            }
+            int index;
+            bool added;
+            Mutex gate = null;      // several files chosen in Explorer = several Bontot.exe at once
+            bool locked = false;
+            try
+            {
+                try { gate = new Mutex(false, "Local\\Bontot.PinFile"); locked = gate.WaitOne(5000); }
+                catch (AbandonedMutexException) { locked = true; }
+                catch (Exception ex) { Log(ex); }
+                Config.Load();
+                added = Config.AddPin(pin, out index);
+                if (added) Config.SavePins();
+            }
+            finally
+            {
+                if (gate != null)
+                {
+                    if (locked) { try { gate.ReleaseMutex(); } catch (Exception) { } }
+                    gate.Dispose();
+                }
+            }
+            Post(MsgPins, index, added ? 1 : 0);   // no dock running: it reads pins.txt at its next start
+            return 0;
         }
 
         /// <summary>Bontot.exe --position left|right|top|bottom : moves the running dock (or saves it for next start).</summary>
@@ -111,6 +152,7 @@ namespace Bontot
             Theme.Apply(Config.Accent);
             if (Config.FirstRun || Config.Migrated) Config.Autostart = true;   // also replaces the old "IslandDock" Run entry
             if (Elevation.IsElevated && Elevation.TaskInstalledCached) Config.SetRunValue(false);   // never two autostarts
+            ExplorerMenu.Apply(Config.ExplorerMenu);   // keeps "Pin to Bontot" pointing at this exe
             string flag = Path.Combine(Config.Dir, ReopenFlag);
             if (File.Exists(flag))
             {

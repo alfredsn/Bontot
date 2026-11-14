@@ -448,18 +448,9 @@ namespace Bontot
         {
             menuActed = true;
             CloseStack();
-            try
-            {
-                Native.AllowSetForegroundWindow(Native.ASFW_ANY);
-                if (reveal) Elevation.Start(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "/select,\"" + e.Path + "\"", null);
-                else if (File.Exists(e.Path) || Directory.Exists(e.Path)) Elevation.Start(e.Path, null, System.IO.Path.GetDirectoryName(e.Path));
-                else ShowHint("“" + Shorten(e.Name, 40) + "” is gone", "It was moved or deleted", 3000);
-            }
-            catch (Exception ex)
-            {
-                Program.Log("Open download '" + e.Path + "': " + ex.Message);
-                ShowHint("Couldn't open " + Shorten(e.Name, 30), ex.Message, 4000);
-            }
+            string name = Shorten(e.Name, 30);
+            if (reveal) Open(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "/select,\"" + e.Path + "\"", null, null, null, name);
+            else Open(e.Path, null, System.IO.Path.GetDirectoryName(e.Path), null, null, name);   // a file that is gone meanwhile shows up as a hint
         }
     }
 }

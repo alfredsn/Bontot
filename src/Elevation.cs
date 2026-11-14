@@ -268,7 +268,8 @@ namespace Bontot
         // ---------- starting apps without admin rights ----------
 
         /// <summary>ShellExecute-style start of a file, folder, URL, shell: path or exe (+ arguments).
-        /// From an elevated dock the app gets the desktop user's normal rights, never admin.</summary>
+        /// From an elevated dock the app gets the desktop user's normal rights, never admin.
+        /// Blocks until Windows has taken the request: call it through <see cref="Launcher"/>, not on the UI thread.</summary>
         public static bool Start(string file, string args, string dir)
         {
             if (string.IsNullOrEmpty(file)) return false;
@@ -280,14 +281,18 @@ namespace Bontot
                 using (Process.Start(psi)) { }
                 return true;
             }
-            if (StartUnelevated(Path.Combine(Environment.SystemDirectory, "rundll32.exe"),
-                "shell32.dll,ShellExec_RunDLL " + Quote(file) + (string.IsNullOrEmpty(args) ? "" : " " + args), dir)) return true;
-            if (string.IsNullOrEmpty(args))
+            // 1. Let Explorer open it, exactly like a click in the Start menu.
+            if (DesktopShell.Execute(file, args, dir)) return true;
+            // 2. No desktop shell to ask: a helper process with the shell's token.
+            //    rundll32's ShellExec_RunDLL only understands real paths (it silently does nothing for
+            //    shell:AppsFolder\… items), so everything else goes through explorer.exe.
+            bool onDisk = File.Exists(file) || Directory.Exists(file);
+            if (onDisk || !string.IsNullOrEmpty(args))
             {
-                // Explorer started from an admin process hands the request to the running (normal-rights) shell.
-                using (Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), Quote(file)) { UseShellExecute = false })) { }
-                return true;
+                if (StartUnelevated(Path.Combine(Environment.SystemDirectory, "rundll32.exe"),
+                    "shell32.dll,ShellExec_RunDLL " + Quote(file) + (string.IsNullOrEmpty(args) ? "" : " " + args), dir)) return true;
             }
+            else if (StartUnelevated(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), Quote(file), dir)) return true;
             throw new InvalidOperationException("Couldn't start it without admin rights (see error.log).");
         }
 

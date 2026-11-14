@@ -17,8 +17,13 @@ namespace Bontot
         public Pin Pin;
         public List<WinInfo> Windows = new List<WinInfo>();
         public bool Active, Launching, Full;
+        // A launch the dock is following: when it began, the task windows that existed then, whether the app already
+        // had a window, and the window that was in front (see DockWindow.Track / FollowLaunch).
         public DateTime LaunchAt;
-        public int LaunchCount, Num = -1;        // Num: Win+Num shortcut (10 = Win+0), -1 = none
+        public HashSet<IntPtr> LaunchSeen = new HashSet<IntPtr>();
+        public bool LaunchHad;
+        public IntPtr LaunchFg;
+        public int Num = -1;                     // Win+Num shortcut (10 = Win+0), -1 = none
         public Border Badge;
         public TextBlock BadgeText;
         public FrameworkElement Root;
@@ -27,7 +32,8 @@ namespace Bontot
         public TextBlock Hours, Minutes;
         public readonly MatrixTransform Xf = new MatrixTransform();
         // H = length along the dock at rest, LH = current (magnified) slot length, Rest/Cu = centre along the dock
-        public double H, LH, Rest, Mag, Press = 1, PressV, PressTarget = 1, Appear = 1, Off, Cu, Hop;
+        // Lift = how far a dragged tile floats off the dock
+        public double H, LH, Rest, Mag, Press = 1, PressV, PressTarget = 1, Appear = 1, Off, Cu, Hop, Lift;
         public Rect Box;                          // where the tile is drawn right now (window coordinates)
         public bool IsSep { get { return Kind == "sep"; } }
     }
@@ -41,7 +47,13 @@ namespace Bontot
         readonly List<string> runningOrder = new List<string>();
         string tileSig, hintTitle, hintSub, tipKey;
         double restStart, restEnd, capStart, capEnd, lastShadowStart = -1, lastShadowLen = -1, tipW, tipH;
-        int hot = -1, pressed = -1, menuTile = -1, hintTile = -1, battPct = -1, lastBattery = -99, lastMinute = -1;
+        int hot = -1, menuTile = -1, hintTile = -1, battPct = -1, lastBattery = -99, lastMinute = -1;
+        Tile pressTile, dragTile;                 // tile under the held mouse button; tile being dragged along the dock
+        bool pressFixed;                          // the pressed tile can't be moved (built-in item, nothing to swap with)
+        double pressU, dragGrab, dragU;           // pointer at press (dock space); pointer minus tile centre; dragged tile's centre
+        int dragFrom, dragLo, dragHi;             // where the drag started and the range it may move in (indexes in tiles)
+        Tile lastClickTile;                       // for ignoring the second click of a double-click
+        DateTime lastClickAt = DateTime.MinValue;
         long recycleItems;
         bool animating, tipVisible, charging, menuActed;
         DateTime hotSince = DateTime.MinValue, tipGone = DateTime.MinValue, hintUntil = DateTime.MinValue, lastRecycle = DateTime.MinValue;
@@ -226,21 +238,41 @@ namespace Bontot
             string fgKey = null;
             foreach (var w in wins) if (w.Hwnd == fg || w.Hwnd == root) { fgKey = w.Key; break; }
 
-            foreach (var t in tiles)
+            Tile[] now = tiles.ToArray();        // following a launch may activate a window, which can re-enter here
+            foreach (var t in now)
             {
                 if (t.Key == null) continue;
                 List<WinInfo> l;
                 t.Windows = groups.TryGetValue(t.Key, out l) ? l : new List<WinInfo>();
                 t.Active = t.Key == fgKey;
-                if (t.Launching && t.Windows.Count > t.LaunchCount) t.Launching = false;
             }
+            foreach (var t in now)
+                if (t.Launching) FollowLaunch(t, wins, fg, root);
             StartAnim();
+        }
+
+        Dictionary<Tile, double> SnapshotCu()
+        {
+            var d = new Dictionary<Tile, double>();
+            foreach (var t in tiles) d[t] = t.Cu;
+            return d;
+        }
+
+        /// <summary>After the order changed: every tile glides from where it was drawn instead of jumping.</summary>
+        void Glide(Dictionary<Tile, double> old)
+        {
+            double[] us = Centers();
+            for (int i = 0; i < tiles.Count; i++)
+            {
+                double u;
+                if (old.TryGetValue(tiles[i], out u)) tiles[i].Off = u - us[i];
+            }
         }
 
         void Rebuild(Dictionary<string, List<WinInfo>> groups)
         {
-            var oldU = new Dictionary<Tile, double>();
-            foreach (var t in tiles) oldU[t] = t.Cu;
+            if (dragTile != null) EndDrag(false);   // a drag works on the tile list that is about to be replaced
+            var oldU = SnapshotCu();
             bool initial = tiles.Count == 0;
 
             var list = new List<Tile>();
@@ -250,6 +282,8 @@ namespace Bontot
             foreach (var p in Config.Pins) list.Add(App(p.Key, p, p.Name, p.LaunchTarget, p.LaunchTarget));
             foreach (var k in runningOrder)
             {
+                Tile known;
+                if (tileCache.TryGetValue("a:" + k, out known)) { known.Pin = null; list.Add(known); continue; }   // no file reads for a tile that exists
                 var w = groups[k][0];
                 string src = w.Aumid != null ? "shell:AppsFolder\\" + w.Aumid : w.ExePath;
                 string name = w.Aumid != null ? w.Title : ShellInfo.FriendlyName(w.ExePath, w.Title);
@@ -264,6 +298,7 @@ namespace Bontot
             if (recycleTile != null) list.Add(recycleTile);
             clockTile = Config.ShowClock ? Clock() : null;
             if (clockTile != null) list.Add(clockTile);
+            if (pressTile != null && !list.Contains(pressTile)) CancelPress();   // the pressed tile is going away
 
             foreach (var t in tiles)
                 if (!list.Contains(t))
@@ -285,16 +320,7 @@ namespace Bontot
             hot = -1;
             Number();
             RestLayout();
-            if (!initial)
-            {
-                // kept tiles glide from their old place instead of jumping
-                double[] us = Centers();
-                for (int i = 0; i < tiles.Count; i++)
-                {
-                    double u;
-                    if (oldU.TryGetValue(tiles[i], out u)) tiles[i].Off = u - us[i];
-                }
-            }
+            if (!initial) Glide(oldU);           // kept tiles glide from their old place instead of jumping
             StartAnim();
         }
 
@@ -417,9 +443,24 @@ namespace Bontot
             ToDock(p, out pu, out pv);
             bool inZone = shown && OnMonitor(p) && InZone(pu, pv);
 
+            // a held button: past a few pixels along the dock the press becomes a drag that reorders the apps
+            if (pressTile != null && !stage.IsMouseCaptured) CancelPress();   // the button went up somewhere we never heard of
+            if (pressTile != null)
+            {
+                busy = true;
+                if (dragTile == null && !pressFixed && shown && Math.Abs(pu - pressU) > Math.Max(6, S * 0.22)) BeginDrag(pu);
+                if (dragTile != null)
+                {
+                    if (!shown || Down(Native.VK_ESCAPE)) EndDrag(false);
+                    else DragMove(pu);
+                }
+            }
+            bool dragging = dragTile != null;
+
             double focusU = double.NaN, prox = 0;
             int newHot = -1;
-            if (menuOpen && menuTile >= 0 && menuTile < tiles.Count) { focusU = tiles[menuTile].Rest; prox = 1; newHot = menuTile; }
+            if (dragging) newHot = tiles.IndexOf(dragTile);   // the dock lies flat while an app is carried along it
+            else if (menuOpen && menuTile >= 0 && menuTile < tiles.Count) { focusU = tiles[menuTile].Rest; prox = 1; newHot = menuTile; }
             else if (inZone)
             {
                 double far = EdgeX + CapW;
@@ -457,17 +498,20 @@ namespace Bontot
                 if (Math.Abs(t.PressTarget - t.Press) > 0.001 || Math.Abs(t.PressV) > 0.01) busy = true;
                 else { t.Press = t.PressTarget; t.PressV = 0; }
 
-                // launch feedback: hop away from the edge until the app shows a window
-                if (t.Launching && (nowUtc - t.LaunchAt).TotalSeconds > 8) t.Launching = false;
+                // launch feedback: hop away from the edge until the app shows a window (LaunchTick ends it)
+                if (t.Launching && (nowUtc - t.LaunchAt).TotalSeconds > LaunchWait + 3) t.Launching = false;   // safety net
                 if (t.Launching && !reducedMotion)
                 {
                     double el = (nowUtc - t.LaunchAt).TotalSeconds;
                     t.Hop = S * 0.32 * Math.Abs(Math.Sin(el * Math.PI / 0.62));
-                    busy = true;
                 }
                 else if (t.Hop > 0.2) { t.Hop *= 1 - a; busy = true; }
                 else t.Hop = 0;
-                if (t.Launching) busy = true;
+                if (t.Launching && shown) busy = true;   // nothing to draw while the dock is tucked away
+
+                // a dragged tile floats a little off the dock
+                double lift = t == dragTile ? S * 0.2 : 0;
+                if (Math.Abs(lift - t.Lift) > 0.2) { t.Lift += (lift - t.Lift) * a; busy = true; } else t.Lift = lift;
             }
 
             double total = PadY * 2;
@@ -480,7 +524,8 @@ namespace Bontot
             for (int i = 0; i < tiles.Count; i++)
             {
                 var t = tiles[i];
-                t.Cu = u + t.LH / 2 + t.Off;
+                if (t == dragTile) { t.Off = 0; t.Cu = dragU; }   // under the pointer; its slot stays open below it
+                else t.Cu = u + t.LH / 2 + t.Off;
                 u += t.LH + Gap;
                 Place(t, i == hot && shown, nowUtc);
             }
@@ -503,7 +548,7 @@ namespace Bontot
             }
             // magnified tiles grow along the dock and pop out away from the screen edge
             double kM = t.H > 0 ? t.LH / t.H : 1, pr = t.Press, k = kM * pr;
-            double v = v0 + 0.35 * S * t.Mag + t.Hop + S * kM * (1 - pr) / 2;
+            double v = v0 + 0.35 * S * t.Mag + t.Hop + t.Lift + S * kM * (1 - pr) / 2;
             Rect box = WinRect(t.Cu - t.H * k / 2, t.H * k, v, S * k);
             t.Box = box;
             t.Xf.Matrix = new Matrix(k, 0, 0, k, box.X, box.Y);
@@ -599,7 +644,7 @@ namespace Bontot
                 anchor = hintTile >= 0 && hintTile < tiles.Count ? tiles[hintTile].Box : WinRect(capStart, capEnd - capStart, EdgeX, CapW);
                 waiting = true;   // keep animating so the hint expires on time
             }
-            else if (shown && !menuOpen && pressed < 0 && hot >= 0 && hot < tiles.Count && !tiles[hot].IsSep)
+            else if (shown && !menuOpen && pressTile == null && hot >= 0 && hot < tiles.Count && !tiles[hot].IsSep)
             {
                 bool warm = tipVisible || (now - tipGone).TotalMilliseconds < 600;
                 if (kbMode || warm || (now - hotSince).TotalMilliseconds >= 220)
@@ -692,7 +737,7 @@ namespace Bontot
                         : "Battery " + battPct + "%" + (charging ? " · charging" : battPct <= 20 ? " · low" : "");
                     return;
             }
-            if (t.Launching && n <= t.LaunchCount) sub = "Opening…";
+            if (t.Launching) sub = "Opening…";
             else if (n == 1) sub = t.Windows[0].Title;
             else if (n > 1) sub = n + " windows · click to switch";
         }

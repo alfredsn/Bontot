@@ -48,6 +48,7 @@ namespace Bontot
         readonly DispatcherTimer holdTimer;      // Win held on its own -> show the number badges
         bool badges, revealedByHold;
         IntPtr focusReturn;                      // where focus goes back after the dock borrowed it
+        DateTime strayFocus = DateTime.MinValue; // since when the dock has been the foreground window for no reason
 
         bool shown, fullscreen, menuOpen, kbMode, reducedMotion;
         int kbIndex = -1, refreshCount;
@@ -55,7 +56,8 @@ namespace Bontot
         IntPtr prevFg;
         DateTime edgeSince = DateTime.MinValue, awaySince = DateTime.MinValue;
         readonly DispatcherTimer edgeTimer, refreshTimer, fgTimer, tbTimer;
-        uint msgTaskbarCreated, msgSetSide, msgSettings, msgReload, msgQuit;
+        readonly DispatcherTimer launchTimer;    // fast window polling while an app the dock started is still coming up
+        uint msgTaskbarCreated, msgSetSide, msgSettings, msgReload, msgQuit, msgPins;
         WinEventProc fgProc;
         IntPtr fgHook;
         Backdrop backdrop;                       // real acrylic blur under the capsule (null when off)
@@ -114,6 +116,7 @@ namespace Bontot
             tbTimer = MakeTimer(700, DispatcherPriority.Background, delegate { tbTimer.Stop(); ApplyTaskbar(Native.GetForegroundWindow()); });
             holdTimer = MakeTimer(650, DispatcherPriority.Normal, delegate { holdTimer.Stop(); OnWinHold(); });
             restyleTimer = MakeTimer(30, DispatcherPriority.Normal, delegate { restyleTimer.Stop(); Restyle(); });
+            launchTimer = MakeTimer(120, DispatcherPriority.Normal, delegate { LaunchTick(); });
 
             SourceInitialized += OnSourceInitialized;
             Loaded += OnLoaded;
@@ -122,6 +125,7 @@ namespace Bontot
             stage.MouseMove += delegate { if (shown) StartAnim(); };
             stage.MouseLeftButtonDown += OnLeftDown;
             stage.MouseLeftButtonUp += OnLeftUp;
+            stage.LostMouseCapture += delegate { CancelPress(); };   // Alt+Tab, a system dialog… while the button is down
             stage.MouseRightButtonUp += OnRightUp;
             stage.MouseUp += OnMiddleUp;
             Closed += delegate { Cleanup(); };
@@ -395,6 +399,22 @@ namespace Bontot
             Refresh(true);
         }
 
+        /// <summary>"Pin to Bontot" in File Explorer (Bontot.exe --pin) wrote pins.txt: show the new pin and point at it.</summary>
+        void PinsFromDisk(int index, bool added)
+        {
+            CancelPress();
+            Config.ReloadPins();
+            tileSig = null;
+            Refresh(true);
+            if (settings != null) settings.SyncFromConfig();
+            if (fullscreen || index < 0 || index >= Config.Pins.Count) return;
+            Pin p = Config.Pins[index];
+            int at = -1;
+            for (int i = 0; i < tiles.Count; i++) if (tiles[i].Pin == p) { at = i; break; }
+            Reveal();
+            ShowHint(p.Name, added ? "Pinned to " + Program.Title : "Already in " + Program.Title, 2800, at);
+        }
+
         /// <summary>Puts the dock behind its edge at once (no animation).</summary>
         void ParkSlide()
         {
@@ -420,8 +440,9 @@ namespace Bontot
             msgSettings = Native.RegisterWindowMessage(Program.MsgSettings);
             msgReload = Native.RegisterWindowMessage(Program.MsgReload);
             msgQuit = Native.RegisterWindowMessage(Program.MsgQuit);
-            // admin mode: let normal-rights processes (Bontot.exe --position / --reload, Explorer restarts) reach this window
-            Elevation.AllowMessages(hwnd, msgTaskbarCreated, msgSetSide, msgSettings, msgReload, msgQuit);
+            msgPins = Native.RegisterWindowMessage(Program.MsgPins);
+            // admin mode: let normal-rights processes (Bontot.exe --position / --reload / --pin, Explorer restarts) reach this window
+            Elevation.AllowMessages(hwnd, msgTaskbarCreated, msgSetSide, msgSettings, msgReload, msgQuit, msgPins);
             sessionNotify = WTSRegisterSessionNotification(hwnd, 0);   // unlock -> re-arm the keyboard hook
             if (!Native.RegisterHotKey(hwnd, 1, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, 0x44))
                 Program.Log("Hotkey Ctrl+Alt+D is already used by another app");
@@ -461,6 +482,14 @@ namespace Bontot
             else if (msgSettings != 0 && (uint)msg == msgSettings) { handled = true; Dispatcher.BeginInvoke(new Action(OpenSettings)); }
             else if (msgReload != 0 && (uint)msg == msgReload) { handled = true; Dispatcher.BeginInvoke(new Action(ReloadConfig)); }
             else if (msgQuit != 0 && (uint)msg == msgQuit) { handled = true; Dispatcher.BeginInvoke(new Action(ExitApp)); }
+            else if (msgPins != 0 && (uint)msg == msgPins)
+            {
+                // only two numbers cross the process boundary; the pin itself is read from pins.txt
+                handled = true;
+                long index = w.ToInt64();
+                bool added = l != IntPtr.Zero;
+                Dispatcher.BeginInvoke(new Action(delegate { PinsFromDisk(index >= 0 && index < 10000 ? (int)index : -1, added); }));
+            }
             else if (msgSetSide != 0 && (uint)msg == msgSetSide)
             {
                 // Bontot.exe --position <side> from another process
@@ -524,7 +553,7 @@ namespace Bontot
             revealedByHold = false;
             hintUntil = DateTime.MinValue;
             edgeSince = awaySince = DateTime.MinValue;
-            if (pressed >= 0) { pressed = -1; stage.ReleaseMouseCapture(); }
+            CancelPress();
             content.BeginAnimation(OpacityProperty, null);
             content.Opacity = 0;
             content.Visibility = Visibility.Hidden;
@@ -584,7 +613,7 @@ namespace Bontot
 
             bool inside = onMon && InZone(u, v);
             if (inside) StartAnim();
-            if (inside || menuOpen || kbMode || badges || SettingsOpen || DateTime.UtcNow < hintUntil) { awaySince = DateTime.MinValue; return; }
+            if (inside || menuOpen || kbMode || badges || SettingsOpen || pressTile != null || DateTime.UtcNow < hintUntil) { awaySince = DateTime.MinValue; return; }
             if (awaySince == DateTime.MinValue) awaySince = DateTime.UtcNow;
             else if ((DateTime.UtcNow - awaySince).TotalMilliseconds >= 420) Conceal();
         }
@@ -658,20 +687,32 @@ namespace Bontot
                 bool fs = IsFullscreen(fg);
                 if (fs != fullscreen) SetFullscreen(fs);
                 ApplyTaskbar(fg);
-                // The dock only borrows focus (menus, launches from a shortcut). Give it back once that is done.
-                if (fg != hwnd) focusReturn = IntPtr.Zero;
-                else if (focusReturn != IntPtr.Zero && !kbMode && !menuOpen && !AnyLaunching())
-                {
-                    IntPtr r = focusReturn;
-                    focusReturn = IntPtr.Zero;
-                    if (Native.IsWindowVisible(r)) Native.SetForegroundWindow(r);
-                }
                 if (++refreshCount % 60 == 0) ShellInfo.ClearPathCache();
                 if (shown || full) SyncTiles(Tracker.Enumerate(), fg);
+                SettleFocus();
                 if (shown && backdrop != null) backdrop.Restack(hwnd);   // another topmost window may have slipped in between
                 UpdateStatus(full);
             }
             catch (Exception ex) { Program.Log(ex); }
+        }
+
+        /// <summary>The dock only borrows focus (menus, launches from a shortcut). Once that is over and nothing else
+        /// took the foreground, it goes back to the window the user was in.</summary>
+        void SettleFocus()
+        {
+            if (Native.GetForegroundWindow() != hwnd) { focusReturn = IntPtr.Zero; strayFocus = DateTime.MinValue; return; }
+            if (kbMode || menuOpen || AnyLaunching()) { strayFocus = DateTime.MinValue; return; }
+            IntPtr r = focusReturn;
+            focusReturn = IntPtr.Zero;
+            if (r != IntPtr.Zero && Native.IsWindowVisible(r)) { Native.SetForegroundWindow(r); return; }
+            // The dock is in front with nothing to do there: Windows can hand it the foreground when the window in
+            // front closes, and typing would then go nowhere. Seen twice in a row = pass it on to the window on top.
+            DateTime now = DateTime.UtcNow;
+            if (strayFocus == DateTime.MinValue) { strayFocus = now; return; }
+            if ((now - strayFocus).TotalMilliseconds < 400) return;
+            strayFocus = DateTime.MinValue;
+            foreach (var w in Tracker.Enumerate())
+                if (!Native.IsIconic(w.Hwnd)) { Native.SetForegroundWindow(w.Hwnd); break; }
         }
 
         void ApplyTaskbar(IntPtr fg)
@@ -943,6 +984,7 @@ namespace Bontot
             if (winKeys != null) winKeys.Stop();
             edgeTimer.Stop();
             refreshTimer.Stop();
+            launchTimer.Stop();
             if (fgHook != IntPtr.Zero) { Native.UnhookWinEvent(fgHook); fgHook = IntPtr.Zero; }
             if (hwnd != IntPtr.Zero) Native.UnregisterHotKey(hwnd, 1);
             TaskbarCtl.Show();

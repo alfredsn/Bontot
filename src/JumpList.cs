@@ -429,13 +429,22 @@ namespace Bontot
         /// <summary>Target exe of a .lnk file (for pinning shortcuts).</summary>
         public static string ResolveShortcut(string lnk)
         {
+            string args;
+            return ResolveShortcut(lnk, out args);
+        }
+
+        /// <summary>Target exe and command-line arguments of a .lnk file.</summary>
+        public static string ResolveShortcut(string lnk, out string args)
+        {
+            args = "";
             object link = Activator.CreateInstance(Type.GetTypeFromCLSID(ClsidShellLink));
             try
             {
                 ((IPersistFile)link).Load(lnk, 0);
                 var l = (IShellLinkW)link;
                 string p = Str(sb => l.GetPath(sb, sb.Capacity, IntPtr.Zero, 0));
-                return p.Length > 0 ? p : null;
+                try { args = Str(sb => l.GetArguments(sb, sb.Capacity)); } catch (Exception) { }
+                return p.Length > 0 ? Environment.ExpandEnvironmentVariables(p) : null;
             }
             finally { Marshal.ReleaseComObject(link); }
         }

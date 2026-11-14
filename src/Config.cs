@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -23,6 +24,46 @@ namespace Bontot
         }
 
         public string LaunchTarget { get { return Environment.ExpandEnvironmentVariables(Launch ?? ""); } }
+
+        /// <summary>A pin for an app (.exe) or a shortcut to one (.lnk); null and a message for anything else.
+        /// A shortcut keeps its own path as the launch target, so its arguments and icon stay.</summary>
+        public static Pin FromFile(string file, out string error)
+        {
+            error = null;
+            try
+            {
+                file = Path.GetFullPath(file.Trim().Trim('"'));
+                if (!File.Exists(file)) { error = "Can't find " + file; return null; }
+                bool lnk = file.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase);
+                string exe = file, args = "";
+                if (lnk) exe = JumpList.ResolveShortcut(file, out args) ?? "";
+                if (!exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    error = lnk
+                        ? "“" + Path.GetFileNameWithoutExtension(file) + "” doesn't point to a program (.exe), so it can't be pinned.\n\n"
+                            + "Store apps: open the app, right-click its icon in the dock and choose “Pin to " + Config.AppName + "”."
+                        : "Only apps (.exe) and shortcuts to apps can be pinned.";
+                    return null;
+                }
+                string match = Path.GetFileName(exe);
+                // Squirrel installers (Discord, Slack, GitHub Desktop…): the shortcut runs "Update.exe --processStart App.exe",
+                // but the windows belong to App.exe.
+                if (match.Equals("update.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    var m = Regex.Match(args ?? "", @"--processStart(?:AndWait)?[ =]+""?([^""\s]+\.exe)", RegexOptions.IgnoreCase);
+                    if (m.Success) match = Path.GetFileName(m.Groups[1].Value);
+                }
+                string label = Path.GetFileNameWithoutExtension(file);
+                string name = lnk ? label : ShellInfo.FriendlyName(exe, label);
+                return new Pin { Name = name.Replace('|', ' ').Trim(), Match = match, Launch = file };
+            }
+            catch (Exception ex)
+            {
+                Program.Log(ex);
+                error = "Couldn't read " + file + ": " + ex.Message;
+                return null;
+            }
+        }
     }
 
     /// <summary>Screen edge the dock sits on.</summary>
@@ -55,6 +96,7 @@ namespace Bontot
         public static int RevealDelay = 150;
         public static int JumpItems = 6;         // recent items per jump-list category (0 = no jump lists)
         public static bool ShowTerminal = true, ShowSettings = true, ShowRecycle = true, ShowClock = true, ShowDownloads = true;
+        public static bool ExplorerMenu = true;  // "Pin to Bontot" in File Explorer's right-click menu
         public static bool FirstRun, Migrated;
         public static List<Pin> Pins = new List<Pin>();
 
@@ -81,7 +123,25 @@ namespace Bontot
         public static void Reload()
         {
             if (File.Exists(SettingsFile)) ReadSettings();
-            if (File.Exists(PinsFile)) Pins = Parse(File.ReadAllLines(PinsFile, Encoding.UTF8));
+            ReloadPins();
+        }
+
+        /// <summary>Re-reads pins.txt only (another Bontot.exe added a pin: "Pin to Bontot" in File Explorer).</summary>
+        public static void ReloadPins()
+        {
+            try { if (File.Exists(PinsFile)) Pins = Parse(File.ReadAllLines(PinsFile, Encoding.UTF8)); }
+            catch (Exception ex) { Program.Log(ex); }
+        }
+
+        /// <summary>Adds a pin unless that app is pinned already. <paramref name="index"/> = where it is in the list,
+        /// <paramref name="at"/> = position to insert at (-1 = at the end).</summary>
+        public static bool AddPin(Pin p, out int index, int at = -1)
+        {
+            for (int i = 0; i < Pins.Count; i++)
+                if (Pins[i].Key == p.Key) { index = i; return false; }
+            index = at < 0 || at > Pins.Count ? Pins.Count : at;
+            Pins.Insert(index, p);
+            return true;
         }
 
         /// <summary>Carries the settings over from the app's old name (Island Dock).</summary>
@@ -106,7 +166,7 @@ namespace Bontot
             Accent = Color.FromRgb(0x5C, 0xC8, 0xFF);
             Tint = Color.FromRgb(0x12, 0x16, 0x26);
             Glass = 0.7; IconSize = 29; Grow = 0.45; Gap = 7; Pad = 7; Outline = true; Blur = true; Radius = 1;
-            RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false;
+            RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false; ExplorerMenu = true;
             ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = true;
         }
 
@@ -142,6 +202,7 @@ namespace Bontot
                         case "showsettings": ShowSettings = IsTrue(v); break;
                         case "showrecycle": ShowRecycle = IsTrue(v); break;
                         case "showclock": ShowClock = IsTrue(v); break;
+                        case "explorermenu": ExplorerMenu = IsTrue(v); break;
                         case "position": { Side s; if (TryParseSide(v, out s)) Position = s; break; }
                     }
                 }
@@ -175,6 +236,8 @@ namespace Bontot
             sb.AppendLine("showNativeTaskbar=" + Bool(ShowNativeTaskbar));
             sb.AppendLine("# winNumberKeys: Win+1..9/0 open the dock items in order (Start and the clock are not counted)");
             sb.AppendLine("winNumberKeys=" + Bool(WinNumberKeys));
+            sb.AppendLine("# explorerMenu: \"Pin to Bontot\" when you right-click an app or shortcut in File Explorer");
+            sb.AppendLine("explorerMenu=" + Bool(ExplorerMenu));
             sb.AppendLine("# built-in items");
             sb.AppendLine("showTerminal=" + Bool(ShowTerminal));
             sb.AppendLine("showSettings=" + Bool(ShowSettings));
@@ -207,6 +270,7 @@ namespace Bontot
         static List<Pin> Parse(IEnumerable<string> lines)
         {
             var list = new List<Pin>();
+            var seen = new HashSet<string>();
             foreach (string raw in lines)
             {
                 string line = raw.Trim();
@@ -215,7 +279,7 @@ namespace Bontot
                 if (f.Length < 3 || f[1].Trim().Length == 0) continue;
                 var p = new Pin();
                 p.Name = f[0].Trim(); p.Match = f[1].Trim(); p.Launch = f[2].Trim();
-                list.Add(p);
+                if (seen.Add(p.Key)) list.Add(p);   // one tile per app: a second line for the same app is ignored
             }
             return list;
         }
@@ -279,6 +343,40 @@ namespace Bontot
                     if (k.GetValue("IslandDock") != null) k.DeleteValue("IslandDock");   // old name
                     if (on) k.SetValue(AppName, "\"" + ExePath + "\"");
                     else if (k.GetValue(AppName) != null) k.DeleteValue(AppName);
+                }
+            }
+            catch (Exception ex) { Program.Log(ex); }
+        }
+    }
+
+    /// <summary>"Pin to Bontot" in File Explorer's right-click menu for apps (.exe) and shortcuts (.lnk): the desktop,
+    /// folders, and the Start menu's "Open file location". A per-user registry verb that runs "Bontot.exe --pin &lt;file&gt;".
+    /// Windows 11 lists classic verbs like this one under "Show more options" (or Shift + right-click); its Start menu
+    /// itself takes no third-party entries.</summary>
+    internal static class ExplorerMenu
+    {
+        const string Verb = "Bontot.Pin";
+        static readonly string[] Roots =
+        {
+            @"Software\Classes\SystemFileAssociations\.exe\shell\",
+            @"Software\Classes\SystemFileAssociations\.lnk\shell\"
+        };
+
+        /// <summary>Adds the menu entry (pointing at this exe) or removes it.</summary>
+        public static void Apply(bool on)
+        {
+            try
+            {
+                string label = "Pin to " + Config.AppName, command = "\"" + Config.ExePath + "\" --pin \"%1\"";
+                foreach (string root in Roots)
+                {
+                    if (!on) { Registry.CurrentUser.DeleteSubKeyTree(root + Verb, false); continue; }
+                    using (var k = Registry.CurrentUser.CreateSubKey(root + Verb))
+                    using (var c = k.CreateSubKey("command"))
+                    {
+                        if (!label.Equals(k.GetValue("") as string)) k.SetValue("", label);
+                        if (!command.Equals(c.GetValue("") as string, StringComparison.OrdinalIgnoreCase)) c.SetValue("", command);
+                    }
                 }
             }
             catch (Exception ex) { Program.Log(ex); }
