@@ -106,6 +106,7 @@ namespace Bontot
         public static int RevealDelay = 150;
         public static int JumpItems = 6;         // recent items per jump-list category (0 = no jump lists)
         public static bool ShowTerminal = true, ShowSettings = true, ShowRecycle = true, ShowClock = true, ShowDownloads = true;
+        public static bool ShowQuick = true;    // Quick settings tile: Wi-Fi, Bluetooth, microphone, sound, brightness
         public static bool ExplorerMenu = true;  // "Pin to Bontot" in File Explorer's right-click menu
         // ---- media island ----
         public static IslandMode IslandShow = IslandMode.Smart;
@@ -183,7 +184,7 @@ namespace Bontot
             Tint = Color.FromRgb(0x12, 0x16, 0x26);
             Glass = 0.7; IconSize = 29; Grow = 0.45; Gap = 7; Pad = 7; Outline = true; Blur = true; Radius = 1;
             RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false; ExplorerMenu = true;
-            ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = true;
+            ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = ShowQuick = true;
             IslandShow = IslandMode.Smart; IslandWhere = IslandPlace.Auto;
             IslandHover = IslandPeek = IslandHidePaused = true;
         }
@@ -212,6 +213,7 @@ namespace Bontot
                         case "blur": Blur = IsTrue(v); break;
                         case "radius": Radius = Clamp(Num(v), 0.15, 1); break;
                         case "showdownloads": ShowDownloads = IsTrue(v); break;
+                        case "showquick": ShowQuick = IsTrue(v); break;
                         case "revealdelay": RevealDelay = (int)Clamp(Num(v), 0, 2000); break;
                         case "jumpitems": JumpItems = (int)Clamp(Num(v), 0, 15); break;
                         case "shownativetaskbar": ShowNativeTaskbar = IsTrue(v); break;
@@ -268,6 +270,7 @@ namespace Bontot
             sb.AppendLine("showRecycle=" + Bool(ShowRecycle));
             sb.AppendLine("showClock=" + Bool(ShowClock));
             sb.AppendLine("showDownloads=" + Bool(ShowDownloads));
+            sb.AppendLine("showQuick=" + Bool(ShowQuick));
             sb.AppendLine("# media island: what is playing. islandMode = off, ondemand, smart (steps aside while the playing app is in front) or always;");
             sb.AppendLine("# islandPosition = auto (top, or bottom when the dock is on top), top or bottom; islandHover = opens when the pointer rests on it,");
             sb.AppendLine("# islandPeek = opens briefly for each new track, islandHidePaused = hides 30 s after playback pauses");

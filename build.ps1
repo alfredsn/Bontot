@@ -9,8 +9,13 @@ $refs = @(
   "$wpf\PresentationFramework.dll", "$wpf\PresentationCore.dll", "$wpf\WindowsBase.dll",
   "$fw\System.Xaml.dll", "$fw\System.dll", "$fw\System.Core.dll",
   # Windows Runtime (media island: now playing): metadata that ships with Windows 10 and 11, no SDK needed
-  "$fw\System.Runtime.dll", "$fw\System.Runtime.InteropServices.WindowsRuntime.dll", "$winmd\Windows.Foundation.winmd", "$winmd\Windows.Media.winmd", "$winmd\Windows.Storage.winmd"
+  "$fw\System.Runtime.dll", "$fw\System.Runtime.InteropServices.WindowsRuntime.dll", "$winmd\Windows.Foundation.winmd", "$winmd\Windows.Media.winmd", "$winmd\Windows.Storage.winmd",
+  # quick settings: Wi-Fi/Bluetooth radios, the connection name, display brightness (WMI)
+  "$winmd\Windows.Devices.winmd", "$winmd\Windows.Networking.winmd", "$fw\System.Management.dll"
 ) | ForEach-Object { "/r:$_" }
+# app icon (Explorer, Start, Alt+Tab, the dock); regenerate with tools\make-icon.ps1
+$icon = Join-Path $root 'assets\Bontot.ico'
+if (Test-Path $icon) { $refs += "/win32icon:$icon" }
 $src = Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object { $_.FullName }
 & "$fw\csc.exe" /nologo /target:winexe /platform:anycpu /codepage:65001 /optimize+ /warn:4 `
   "/out:$root\bin\Bontot.exe" @refs @src

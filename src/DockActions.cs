@@ -247,6 +247,7 @@ namespace Bontot
                 case "clock": Keys.Combo(Native.VK_LWIN, Native.VK_N); break;
                 case "recycle": ShellOpen("shell:RecycleBinFolder", t); break;
                 case "downloads": ToggleStack(t, !mouse); break;
+                case "quick": ToggleQuick(t, !mouse); break;
                 default: AppClick(t); break;
             }
         }
@@ -291,6 +292,7 @@ namespace Bontot
                 if (t == null) return;
                 if (alt) { KeyboardMenu(t); return; }                            // Win+Alt+n: item menu (taskbar: jump list)
                 if (t.Id == "downloads") { KeyboardStack(t); return; }            // Win+n: the Downloads stack
+                if (t.Id == "quick") { KeyboardQuick(t); return; }               // Win+n: the Quick settings panel
                 if (shift || t.Windows.Count == 0) { KeyLaunch(t); return; }     // Win+Shift+n: new window
                 if (ctrl) { WindowCtl.Activate(t.Windows[0].Hwnd); return; }     // Win+Ctrl+n: last active window
                 AppClick(t);                                                     // open / switch / minimise / cycle
@@ -495,6 +497,7 @@ namespace Bontot
                 case "start": StartMenu(m); break;
                 case "recycle": RecycleMenu(m); break;
                 case "downloads": DownloadsMenu(m, t); break;
+                case "quick": QuickMenu(m, t); break;
                 case "clock": ClockMenu(m); break;
                 default: AppMenu(m, t, before); break;
             }

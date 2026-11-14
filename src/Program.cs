@@ -37,8 +37,8 @@ namespace Bontot
             catch (UnauthorizedAccessException) { created = false; }   // the running dock has admin rights
             if (!created)
             {
-                // Already running: a second start (double-click, --settings) opens the settings window.
-                return Post(MsgSettings) ? 0 : 1;
+                // Already running: a second start (Start menu, double-click, --settings) brings up the one settings window.
+                return OpenInRunningDock() ? 0 : 1;
             }
             bool wantSettings = args.Length == 1 && args[0] == "--settings";
             // Admin mode is on but this copy was started by hand without admin rights: start the task instead, so
@@ -52,7 +52,7 @@ namespace Bontot
                 if (Elevation.RunTask()) return 0;
                 try { mutex = new Mutex(true, "Local\\Bontot.Singleton", out created); }
                 catch (UnauthorizedAccessException) { created = false; }
-                if (!created) return Post(MsgSettings) ? 0 : 1;
+                if (!created) return OpenInRunningDock() ? 0 : 1;
             }
             try { return RunApp(wantSettings); }
             finally { TaskbarCtl.Show(); }
@@ -73,6 +73,30 @@ namespace Bontot
             catch (Exception) { }
             TaskbarCtl.Show();
             return 0;
+        }
+
+        /// <summary>Asks the running dock to show its settings window. Windows lets a program the user just started bring
+        /// a window to the front, but often not a program that has been running for hours (the dock), so this process
+        /// also brings an open settings window forward itself and hands its right to the dock (see Post).</summary>
+        static bool OpenInRunningDock()
+        {
+            try
+            {
+                IntPtr dock = Native.FindWindow(null, Title), open = Native.FindWindow(null, Title + " settings");
+                if (dock != IntPtr.Zero && open != IntPtr.Zero && Native.IsWindowVisible(open))
+                {
+                    uint dockPid, openPid;
+                    Native.GetWindowThreadProcessId(dock, out dockPid);
+                    Native.GetWindowThreadProcessId(open, out openPid);
+                    if (dockPid == openPid)
+                    {
+                        if (Native.IsIconic(open)) Native.ShowWindow(open, Native.SW_RESTORE);
+                        Native.SetForegroundWindow(open);
+                    }
+                }
+            }
+            catch (Exception ex) { Log(ex); }
+            return Post(MsgSettings);
         }
 
         /// <summary>Sends a registered message to the running dock; false when no dock is running.</summary>

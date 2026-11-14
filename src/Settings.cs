@@ -320,11 +320,13 @@ namespace Bontot
             SourceInitialized += delegate
             {
                 hwnd = new WindowInteropHelper(this).Handle;
+                Tracker.ShowOwn(hwnd, true);   // in the dock like any app window (the dock's own windows are left out otherwise)
                 int one = 1, caption = 0x00291814, edge = 0x00503A2A;   // COLORREF (BGR) of #141829 / #2A3A50
                 Native.DwmSetWindowAttribute(hwnd, Native.DWMWA_USE_IMMERSIVE_DARK_MODE, ref one, 4);
                 Native.DwmSetWindowAttribute(hwnd, Native.DWMWA_CAPTION_COLOR, ref caption, 4);
                 Native.DwmSetWindowAttribute(hwnd, Native.DWMWA_BORDER_COLOR, ref edge, 4);
             };
+            Closed += delegate { if (hwnd != IntPtr.Zero) Tracker.ShowOwn(hwnd, false); };
             PreviewKeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape) Close(); };
             Closing += delegate { if (saveTimer.IsEnabled) { saveTimer.Stop(); Config.SaveSettings(); } };
             if (dock != null && dock.Island != null)
@@ -794,6 +796,7 @@ namespace Bontot
             ToggleRow(card, "settings", "Settings", null, () => Config.ShowSettings, v => { Config.ShowSettings = v; Restyle(); });
             ToggleRow(card, "downloads", "Downloads stack", "Click it to see your newest downloads in a grid", () => Config.ShowDownloads, v => { Config.ShowDownloads = v; Restyle(); });
             ToggleRow(card, "recycle", "Recycle Bin", "Shows when it has items; right-click to empty", () => Config.ShowRecycle, v => { Config.ShowRecycle = v; Restyle(); });
+            ToggleRow(card, "quick", "Quick settings", "Wi‑Fi, Bluetooth, microphone, sound and brightness in one click", () => Config.ShowQuick, v => { Config.ShowQuick = v; Restyle(); });
             ToggleRow(card, "clock", "Clock & battery", null, () => Config.ShowClock, v => { Config.ShowClock = v; Restyle(); });
         }
 

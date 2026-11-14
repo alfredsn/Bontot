@@ -289,13 +289,15 @@ namespace Bontot
                 string name = w.Aumid != null ? w.Title : ShellInfo.FriendlyName(w.ExePath, w.Title);
                 list.Add(App(k, null, name, src, src));
             }
-            bool any = Config.ShowTerminal || Config.ShowSettings || Config.ShowDownloads || Config.ShowRecycle || Config.ShowClock;
+            bool any = Config.ShowTerminal || Config.ShowSettings || Config.ShowDownloads || Config.ShowRecycle || Config.ShowQuick || Config.ShowClock;
             if (any) list.Add(Sep(1));
             if (Config.ShowTerminal) list.Add(Builtin("terminal", "Terminal"));
             if (Config.ShowSettings) list.Add(Builtin("settings", "Settings"));
             if (Config.ShowDownloads) list.Add(Builtin("downloads", "Downloads"));
             recycleTile = Config.ShowRecycle ? Builtin("recycle", "Recycle Bin") : null;
             if (recycleTile != null) list.Add(recycleTile);
+            if (Config.ShowQuick) list.Add(Builtin("quick", "Quick settings"));   // next to the clock, like the Windows system tray
+            else CloseQuick();
             clockTile = Config.ShowClock ? Clock() : null;
             if (clockTile != null) list.Add(clockTile);
             if (pressTile != null && !list.Contains(pressTile)) CancelPress();   // the pressed tile is going away
@@ -724,6 +726,7 @@ namespace Bontot
             switch (t.Kind == "app" ? "app" : t.Id)
             {
                 case "start": sub = "Right-click for quick actions"; return;
+                case "quick": sub = QuickTip(); return;
                 case "recycle": sub = recycleItems > 0 ? Plural(recycleItems, "item") : "Empty"; return;
                 case "downloads":
                     {

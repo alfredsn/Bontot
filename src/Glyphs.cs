@@ -83,6 +83,7 @@ namespace Bontot
                 case "settings": return Settings();
                 case "recycle": return Recycle(alt);
                 case "downloads": return Downloads();
+                case "quick": return Quick();
             }
             return null;
         }
@@ -166,6 +167,19 @@ namespace Bontot
             Bloom(g, 12, 9, 8, 0.45);
             Fill(g, BaseFill(), G("M3 13.6H8.1L9.5 15.8H14.5L15.9 13.6H21V18.1A1.9 1.9 0 0 1 19.1 20H4.9A1.9 1.9 0 0 1 3 18.1Z"));
             Line(g, Stroke(AccentFill(), 2.2), G("M12 3.6V11.6M8.5 8.4L12 11.9L15.5 8.4"));
+            return Done(g);
+        }
+
+        /// <summary>Quick settings: two switches, the top one on (accent knob), like Control Center.</summary>
+        static ImageSource Quick()
+        {
+            var g = New();
+            Bloom(g, 16.5, 7.8, 7.5, 0.5);
+            var b = BaseFill();
+            Fill(g, b, new RectangleGeometry(new Rect(2.8, 4.3, 18.4, 7), 3.5, 3.5));
+            Fill(g, AccentFill(), new EllipseGeometry(new Point(17.6, 7.8), 2.45, 2.45));
+            Fill(g, b, new RectangleGeometry(new Rect(2.8, 12.7, 18.4, 7), 3.5, 3.5));
+            Fill(g, Solid(Alpha(Groove, 0.75)), new EllipseGeometry(new Point(6.4, 16.2), 2.45, 2.45));
             return Done(g);
         }
 

@@ -366,6 +366,8 @@ namespace Bontot
             if (settings != null) settings.ShowSection(section);
         }
 
+        /// <summary>There is only ever one settings window: opening it again (dock menu, a second Bontot.exe from the
+        /// Start menu or a shortcut, --settings) brings the open one forward, restored if it was minimised.</summary>
         internal void OpenSettings()
         {
             try
@@ -373,7 +375,13 @@ namespace Bontot
                 if (settings == null)
                 {
                     settings = new SettingsWindow(this);
-                    settings.Closed += delegate { settings = null; StartAnim(); };
+                    settings.Closed += delegate
+                    {
+                        settings = null;
+                        StartAnim();
+                        // its dock item goes (not while quitting: a refresh then could hide the taskbar Cleanup just restored)
+                        if (!quitting) Dispatcher.BeginInvoke(new Action(delegate { if (!quitting) Refresh(true); }), DispatcherPriority.Background);
+                    };
                     settings.Show();
                 }
                 else
@@ -381,9 +389,12 @@ namespace Bontot
                     if (settings.WindowState == WindowState.Minimized) settings.WindowState = WindowState.Normal;
                     settings.Show();
                 }
-                Native.SetForegroundWindow(new WindowInteropHelper(settings).Handle);
+                // the same foreground rules as switching to any app from the dock: a plain SetForegroundWindow is often
+                // refused (the dock isn't the foreground app), which left the window behind the one in front
+                WindowCtl.Activate(new WindowInteropHelper(settings).Handle);
                 settings.Activate();
                 if (!shown) Reveal();
+                Refresh(true);   // its dock item shows right away
             }
             catch (Exception ex) { Program.Log(ex); }
         }
@@ -487,6 +498,10 @@ namespace Bontot
                 island.SetFullscreen(fullscreen);
             }
             catch (Exception ex) { Program.Log(ex); island = null; }
+            // Quick settings: radios and brightness load in the background a little after start, off the busy start-up path
+            var warm = new DispatcherTimer(DispatcherPriority.Background, Dispatcher) { Interval = TimeSpan.FromSeconds(3) };
+            warm.Tick += delegate { warm.Stop(); WarmQuick(); };
+            warm.Start();
             if (Config.FirstRun)
             {
                 Reveal();
@@ -1008,8 +1023,10 @@ namespace Bontot
 
         void Cleanup()
         {
+            quitting = true;
             if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
             if (island != null) { try { island.Close(); } catch (Exception) { } island = null; }
+            try { DisposeQuick(); } catch (Exception ex) { Program.Log(ex); }
             if (sessionNotify) { WTSUnRegisterSessionNotification(hwnd); sessionNotify = false; }
             if (winKeys != null) winKeys.Stop();
             edgeTimer.Stop();
@@ -1020,8 +1037,11 @@ namespace Bontot
             TaskbarCtl.Show();
         }
 
+        bool quitting;
+
         internal void ExitApp()
         {
+            quitting = true;
             if (settings != null) { try { settings.Close(); } catch (Exception) { } }
             Cleanup();
             Application.Current.Shutdown();

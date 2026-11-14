@@ -169,6 +169,16 @@ namespace Bontot
             "ApplicationManager_ImmersiveShellWindow", "Xaml_WindowedPopupClass", "TopLevelWindowForOverflowXamlIsland"
         };
         static readonly uint selfPid = (uint)Process.GetCurrentProcess().Id;
+        static readonly HashSet<IntPtr> own = new HashSet<IntPtr>();
+
+        /// <summary>Bontot's own windows that belong in the dock like any app's (the settings window). Everything else of
+        /// Bontot's (the dock, menus, the island) stays out.</summary>
+        public static void ShowOwn(IntPtr h, bool on)
+        {
+            lock (own) { if (on) own.Add(h); else own.Remove(h); }
+        }
+
+        static bool IsOwn(IntPtr h) { lock (own) return own.Contains(h); }
 
         public static string ClassOf(IntPtr h)
         {
@@ -215,7 +225,7 @@ namespace Bontot
 
             uint pid;
             Native.GetWindowThreadProcessId(h, out pid);
-            if (pid == selfPid) return null;
+            if (pid == selfPid && !IsOwn(h)) return null;
             string path = ShellInfo.ProcessPath(pid);
             string exe = path == null ? "" : Path.GetFileName(path).ToLowerInvariant();
 
