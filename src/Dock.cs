@@ -27,6 +27,7 @@ namespace Bontot
         double Gap { get { return Config.Gap; } }
         IntPtr hwnd;
         SettingsWindow settings;
+        IslandWindow island;                     // media island at the top of the screen (null when it couldn't start)
         readonly DispatcherTimer restyleTimer;   // coalesces slider changes from the settings window
         double dpi = 1, mainLen = 720;           // mainLen = length of the screen edge the dock sits on (DIPs)
         RECT mon;
@@ -295,6 +296,7 @@ namespace Bontot
             tileCache.Clear();
             Relayout();
             if (keep) KeepShown();
+            if (island != null) island.Recolor();
         }
 
         /// <summary>Colour-only update (accent and background) without rebuilding the tiles, so it can follow a
@@ -304,7 +306,7 @@ namespace Bontot
             try
             {
                 Glyphs.Accent = Config.Accent;
-                if (menus) Theme.Apply(Config.Accent);
+                if (menus) { Theme.Apply(Config.Accent); if (island != null) island.Recolor(); }
                 MakeBrushes();
                 StyleCapsule();
                 if (backdrop != null && blurOk) backdrop.SetTint(Config.Tint);
@@ -346,6 +348,22 @@ namespace Bontot
             refreshTimer.Interval = TimeSpan.FromMilliseconds(500);
             Refresh(true);
             StartAnim();
+            TellIsland();
+        }
+
+        internal IslandWindow Island { get { return island; } }
+
+        /// <summary>The island steps aside while the dock is out on the same edge (only when the user put them there).</summary>
+        void TellIsland()
+        {
+            if (island != null) island.SetDockCovers(shown && side == island.Edge);
+        }
+
+        /// <summary>Opens the settings window scrolled to a section ("island").</summary>
+        internal void OpenSettings(string section)
+        {
+            OpenSettings();
+            if (settings != null) settings.ShowSection(section);
         }
 
         internal void OpenSettings()
@@ -380,6 +398,7 @@ namespace Bontot
             if (Config.Position != side) { side = Config.Position; }
             Restyle();
             ApplyTaskbar(IntPtr.Zero);
+            if (island != null) island.ApplyConfig();
             if (settings != null) settings.SyncFromConfig();
         }
 
@@ -460,6 +479,14 @@ namespace Bontot
             winKeys.Start();
             edgeTimer.Start();
             refreshTimer.Start();
+            try
+            {
+                island = new IslandWindow(this);
+                island.Start();
+                island.Place(mon);
+                island.SetFullscreen(fullscreen);
+            }
+            catch (Exception ex) { Program.Log(ex); island = null; }
             if (Config.FirstRun)
             {
                 Reveal();
@@ -523,6 +550,7 @@ namespace Bontot
             Left = side == Side.Right ? l + w - PanelW : l;
             Top = side == Side.Bottom ? t + h - PanelW : t;
             PlaceRect(handle, mainLen / 2 - 23, 46, 3, 4);
+            if (island != null) island.Place(mon);
             RestLayout();
             StartAnim();
         }
@@ -583,6 +611,7 @@ namespace Bontot
             BuildShadow();
             PlaceOnMonitor();
             Refresh(true);
+            TellIsland();
         }
 
         // ---------- reveal / hide ----------
@@ -603,6 +632,8 @@ namespace Bontot
                 double mid = mainLen / 2;
                 UpdateHandle(onMon && !fullscreen && v < 56 && Math.Abs(u - mid) < 140);
                 if (fullscreen || !onMon || buttons) { edgeSince = DateTime.MinValue; return; }
+                // the media island owns the middle of its edge: resting there opens the island, not the dock
+                if (island != null && side == island.Edge && island.Claims(p)) { edgeSince = DateTime.MinValue; return; }
                 bool onHandle = v <= 10 && Math.Abs(u - mid) <= 34;
                 bool atEdge = v <= 1.5 && u >= restStart - 20 && u <= restEnd + 20;
                 if (!onHandle && !atEdge) { edgeSince = DateTime.MinValue; return; }
@@ -649,6 +680,7 @@ namespace Bontot
             Animate(handle, OpacityProperty, 0, 120, null, null);
             refreshTimer.Interval = TimeSpan.FromMilliseconds(500);
             StartAnim();
+            TellIsland();
         }
 
         void Conceal()
@@ -669,6 +701,7 @@ namespace Bontot
             handleTarget = -1;
             refreshTimer.Interval = TimeSpan.FromMilliseconds(1200);
             StartAnim();
+            TellIsland();
         }
 
         static void Animate(IAnimatable target, DependencyProperty dp, double to, double ms, IEasingFunction ease, EventHandler done)
@@ -686,6 +719,7 @@ namespace Bontot
                 IntPtr fg = Native.GetForegroundWindow();
                 bool fs = IsFullscreen(fg);
                 if (fs != fullscreen) SetFullscreen(fs);
+                if (island != null) island.SetForeground(fg);
                 ApplyTaskbar(fg);
                 if (++refreshCount % 60 == 0) ShellInfo.ClearPathCache();
                 if (shown || full) SyncTiles(Tracker.Enumerate(), fg);
@@ -736,19 +770,14 @@ namespace Bontot
         bool IsFullscreen(IntPtr fg)
         {
             if (fg == IntPtr.Zero || fg == hwnd) return false;
-            string cls = Tracker.ClassOf(fg);
-            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd") return false;
-            RECT r;
-            if (!Native.GetWindowRect(fg, out r)) return false;
-            if (r.Left > mon.Left || r.Top > mon.Top || r.Right < mon.Right || r.Bottom < mon.Bottom) return false;
-            if (Native.IsZoomed(fg)) return false;
-            long style = Native.GetWindowLongPtr(fg, Native.GWL_STYLE).ToInt64();
-            return (style & Native.WS_CAPTION) != Native.WS_CAPTION;
+            // browsers keep their full-screen video window "maximized", so that can't rule it out (see FullScreen)
+            return FullScreen.Window(fg, mon) || FullScreen.SystemSays();
         }
 
         void SetFullscreen(bool fs)
         {
             fullscreen = fs;
+            if (island != null) island.SetFullscreen(fs);
             if (fs) { Conceal(); if (backdrop != null) backdrop.Hide(); tipPop.IsOpen = false; Visibility = Visibility.Hidden; }
             else { Visibility = Visibility.Visible; tipPop.IsOpen = true; handleTarget = -1; }
         }
@@ -980,6 +1009,7 @@ namespace Bontot
         void Cleanup()
         {
             if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
+            if (island != null) { try { island.Close(); } catch (Exception) { } island = null; }
             if (sessionNotify) { WTSUnRegisterSessionNotification(hwnd); sessionNotify = false; }
             if (winKeys != null) winKeys.Stop();
             edgeTimer.Stop();

@@ -69,6 +69,16 @@ namespace Bontot
     /// <summary>Screen edge the dock sits on.</summary>
     internal enum Side { Left, Right, Top, Bottom }
 
+    /// <summary>When the media island shows.</summary>
+    ///   Smart    - while something plays, except when the app that plays is in front (you're watching it there)
+    ///   Always   - while something plays
+    ///   OnDemand - hidden; the middle of its screen edge brings it out, new tracks show for a moment
+    /// Full-screen apps hide it in every mode.
+    internal enum IslandMode { Off, OnDemand, Smart, Always }
+
+    /// <summary>Where the island sits. Auto: top, or bottom when the dock is on the top edge.</summary>
+    internal enum IslandPlace { Auto, Top, Bottom }
+
     internal static class Config
     {
         public const string AppName = "Bontot";
@@ -97,6 +107,12 @@ namespace Bontot
         public static int JumpItems = 6;         // recent items per jump-list category (0 = no jump lists)
         public static bool ShowTerminal = true, ShowSettings = true, ShowRecycle = true, ShowClock = true, ShowDownloads = true;
         public static bool ExplorerMenu = true;  // "Pin to Bontot" in File Explorer's right-click menu
+        // ---- media island ----
+        public static IslandMode IslandShow = IslandMode.Smart;
+        public static IslandPlace IslandWhere = IslandPlace.Auto;
+        public static bool IslandHover = true;   // opens when the pointer rests on it (off: click to open)
+        public static bool IslandPeek = true;    // opens for a few seconds when a new track starts
+        public static bool IslandHidePaused = true;   // goes away 30 s after playback pauses
         public static bool FirstRun, Migrated;
         public static List<Pin> Pins = new List<Pin>();
 
@@ -168,6 +184,8 @@ namespace Bontot
             Glass = 0.7; IconSize = 29; Grow = 0.45; Gap = 7; Pad = 7; Outline = true; Blur = true; Radius = 1;
             RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false; ExplorerMenu = true;
             ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = true;
+            IslandShow = IslandMode.Smart; IslandWhere = IslandPlace.Auto;
+            IslandHover = IslandPeek = IslandHidePaused = true;
         }
 
         static void ReadSettings()
@@ -203,6 +221,12 @@ namespace Bontot
                         case "showrecycle": ShowRecycle = IsTrue(v); break;
                         case "showclock": ShowClock = IsTrue(v); break;
                         case "explorermenu": ExplorerMenu = IsTrue(v); break;
+                        case "island": if (!IsTrue(v)) IslandShow = IslandMode.Off; break;   // before 1.5: on/off only
+                        case "islandmode": { IslandMode m; if (Enum.TryParse(v, true, out m) && Enum.IsDefined(typeof(IslandMode), m)) IslandShow = m; break; }
+                        case "islandposition": { IslandPlace w; if (Enum.TryParse(v, true, out w) && Enum.IsDefined(typeof(IslandPlace), w)) IslandWhere = w; break; }
+                        case "islandhover": IslandHover = IsTrue(v); break;
+                        case "islandpeek": IslandPeek = IsTrue(v); break;
+                        case "islandhidepaused": IslandHidePaused = IsTrue(v); break;
                         case "position": { Side s; if (TryParseSide(v, out s)) Position = s; break; }
                     }
                 }
@@ -244,6 +268,14 @@ namespace Bontot
             sb.AppendLine("showRecycle=" + Bool(ShowRecycle));
             sb.AppendLine("showClock=" + Bool(ShowClock));
             sb.AppendLine("showDownloads=" + Bool(ShowDownloads));
+            sb.AppendLine("# media island: what is playing. islandMode = off, ondemand, smart (steps aside while the playing app is in front) or always;");
+            sb.AppendLine("# islandPosition = auto (top, or bottom when the dock is on top), top or bottom; islandHover = opens when the pointer rests on it,");
+            sb.AppendLine("# islandPeek = opens briefly for each new track, islandHidePaused = hides 30 s after playback pauses");
+            sb.AppendLine("islandMode=" + IslandShow.ToString().ToLowerInvariant());
+            sb.AppendLine("islandPosition=" + IslandWhere.ToString().ToLowerInvariant());
+            sb.AppendLine("islandHover=" + Bool(IslandHover));
+            sb.AppendLine("islandPeek=" + Bool(IslandPeek));
+            sb.AppendLine("islandHidePaused=" + Bool(IslandHidePaused));
             WriteAtomic(SettingsFile, sb.ToString());
         }
 

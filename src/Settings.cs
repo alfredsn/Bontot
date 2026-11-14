@@ -233,7 +233,7 @@ namespace Bontot
     <Setter Property='Foreground' Value='{StaticResource Ink}'/>
     <Setter Property='CaretBrush' Value='{StaticResource Ink}'/>
     <Setter Property='SelectionBrush' Value='{StaticResource Accent}'/>
-    <Setter Property='FontFamily' Value='Cascadia Mono, Consolas, Segoe UI'/>
+    <Setter Property='FontFamily' Value='Consolas, Segoe UI'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='TextBox'>
@@ -299,6 +299,8 @@ namespace Bontot
         ScrollViewer page;
         DispatcherTimer liveColor;                // coalesces colour-wheel drags into one dock update per frame
         Popup colorPop;
+        FrameworkElement islandCard;
+        TextBlock islandStatus;
 
         public SettingsWindow(DockWindow dock)
         {
@@ -325,6 +327,12 @@ namespace Bontot
             };
             PreviewKeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape) Close(); };
             Closing += delegate { if (saveTimer.IsEnabled) { saveTimer.Stop(); Config.SaveSettings(); } };
+            if (dock != null && dock.Island != null)
+            {
+                Action status = OnIslandStatus;
+                dock.Island.StatusChanged += status;
+                Closed += delegate { if (dock.Island != null) dock.Island.StatusChanged -= status; };
+            }
             Build();
         }
 
@@ -371,6 +379,7 @@ namespace Bontot
             BuildItems(Card(left, "Built-in items", "Start and File Explorer are always there"));
             BuildLook(Card(right, "Look", "Size, colours and glass"));
             BuildPins(Card(right, "Pinned apps", "Dock order from top/left to bottom/right"));
+            BuildIsland(Card(right, "Media island", "What's playing in any app, at the top of the screen"));
             var sv = new ScrollViewer { Content = cols, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(0, 0, 4, 0) };
             sv.PanningMode = PanningMode.VerticalOnly;
             page = sv;
@@ -386,6 +395,7 @@ namespace Bontot
                 ExplorerMenu.Apply(Config.ExplorerMenu);
                 dock.ApplyWinKeys();
                 dock.ApplyTaskbarNow();
+                if (dock.Island != null) dock.Island.ApplyConfig();
                 Rebuild();
                 dock.RestyleSoon();
                 SaveSoon();
@@ -483,7 +493,9 @@ namespace Bontot
         {
             var row = new DockPanel { Margin = new Thickness(0, 6, 0, 6) };
             var chip = new Border { Width = 30, Height = 20, CornerRadius = new CornerRadius(5), BorderThickness = new Thickness(1), BorderBrush = Glyphs.Solid(Color.FromArgb(64, 255, 255, 255)) };
-            var code = new TextBlock { FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"), FontSize = 12, Margin = new Thickness(9, 0, 2, 0), VerticalAlignment = VerticalAlignment.Center };
+            // Consolas, not Cascadia Mono: Windows Terminal supplies Cascadia as a package font, and once Terminal
+            // updates, a dock started earlier still points at the removed package folder and text layout throws.
+            var code = new TextBlock { FontFamily = new FontFamily("Consolas, Segoe UI"), FontSize = 12, Margin = new Thickness(9, 0, 2, 0), VerticalAlignment = VerticalAlignment.Center };
             var face = new StackPanel { Orientation = Orientation.Horizontal };
             face.Children.Add(chip);
             face.Children.Add(code);
@@ -614,7 +626,12 @@ namespace Bontot
             {
                 Side to = s;
                 var rb = new RadioButton { Content = s.ToString(), Style = (Style)Resources["Segment"], GroupName = "side", Tag = s };
-                rb.Checked += delegate { if (!syncing) dock.MoveTo(to); };
+                rb.Checked += delegate
+                {
+                    if (syncing) return;
+                    dock.MoveTo(to);
+                    if (readers.ContainsKey("islandstate")) readers["islandstate"]();   // Auto may move the island to the other edge
+                };
                 grid.Children.Add(rb);
                 buttons.Add(rb);
             }
@@ -879,6 +896,116 @@ namespace Bontot
                 FillPins();
             }
             pinList.SelectedIndex = index;
+        }
+
+        // ---------- media island ----------
+
+        void BuildIsland(StackPanel card)
+        {
+            islandCard = (FrameworkElement)card.Parent;
+            IslandWindow isl = dock.Island;
+            bool avail = isl != null && isl.Available;
+
+            var modeHint = SegmentRow(card, "islandmode", "Show",
+                new[] { IslandMode.Off, IslandMode.OnDemand, IslandMode.Smart, IslandMode.Always }, new[] { "Off", "On demand", "Smart", "Always" },
+                () => Config.IslandShow, v => { Config.IslandShow = v; IslandChanged(); });
+            var placeHint = SegmentRow(card, "islandplace", "Position",
+                new[] { IslandPlace.Auto, IslandPlace.Top, IslandPlace.Bottom }, new[] { "Auto", "Top", "Bottom" },
+                () => Config.IslandWhere, v => { Config.IslandWhere = v; IslandChanged(); });
+            card.Children.Add(new Border { Height = 4 });
+            ToggleRow(card, "islandhover", "Open on hover", "Off: click the island to open it", () => Config.IslandHover, v => { Config.IslandHover = v; IslandChanged(); });
+            ToggleRow(card, "islandpeek", "Show new tracks", "Opens for a few seconds when a song or video starts (never over full screen)",
+                () => Config.IslandPeek, v => { Config.IslandPeek = v; IslandChanged(); });
+            ToggleRow(card, "islandpaused", "Hide when paused", "30 seconds after you pause; it comes back when playback resumes",
+                () => Config.IslandHidePaused, v => { Config.IslandHidePaused = v; IslandChanged(); });
+
+            var row = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+            var preview = new Button { Content = "Preview", Style = (Style)Resources["Link"], VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(12, 0, -4, 0) };
+            preview.Click += delegate { if (dock.Island != null) dock.Island.Preview(); };
+            DockPanel.SetDock(preview, System.Windows.Controls.Dock.Right);
+            row.Children.Add(preview);
+            islandStatus = new TextBlock { Foreground = Dim(), FontSize = 11.5, TextWrapping = TextWrapping.Wrap };
+            row.Children.Add(islandStatus);
+            card.Children.Add(row);
+
+            readers["islandstate"] = delegate
+            {
+                bool on = avail && Config.IslandShow != IslandMode.Off;
+                string edge = isl != null && isl.Edge == Side.Bottom ? "bottom" : "top";
+                ctl["islandmode"].IsEnabled = avail;
+                foreach (string k in new[] { "islandplace", "islandhover", "islandpeek", "islandpaused" }) ctl[k].IsEnabled = on;
+                preview.IsEnabled = on;
+                switch (Config.IslandShow)
+                {
+                    case IslandMode.Off: modeHint.Text = "No island. Media keys and the volume flyout still control playback."; break;
+                    case IslandMode.OnDemand:
+                        modeHint.Text = "Stays hidden; new tracks still show for a moment.";
+                        break;
+                    case IslandMode.Smart:
+                        modeHint.Text = "Shows while something plays, and steps aside while the app that plays is in front (you're watching it there).";
+                        break;
+                    default: modeHint.Text = "Shows whenever something plays, whichever app is in front."; break;
+                }
+                if (Config.IslandShow != IslandMode.Off)
+                    modeHint.Text += " Whenever it's hidden, rest the pointer on the middle of the " + edge + " edge of the screen to bring it out."
+                        + " Full-screen videos and games always hide it.";
+                placeHint.Text = Config.IslandWhere == IslandPlace.Auto
+                    ? "Now at the " + edge + ". Auto uses the top of the screen, or the bottom while the dock is on the top edge."
+                    : Config.IslandWhere == IslandPlace.Top && Config.Position == Side.Top
+                        ? "Shares the top edge with the dock: the middle opens the island, the rest of the edge opens the dock."
+                        : Config.IslandWhere == IslandPlace.Bottom && Config.Position == Side.Bottom
+                            ? "Shares the bottom edge with the dock: the middle opens the island, the rest of the edge opens the dock."
+                            : "Centre of the " + edge + " edge.";
+                islandStatus.Text = isl != null ? isl.StatusText : "The media island couldn't start. Details are in error.log in the settings folder.";
+            };
+        }
+
+        /// <summary>A labelled segmented control (like the dock position) with an explanation line under it that the
+        /// caller fills in from a reader.</summary>
+        TextBlock SegmentRow<T>(StackPanel card, string key, string label, T[] values, string[] names, Func<T> get, Action<T> set)
+        {
+            card.Children.Add(new TextBlock { Text = label, Margin = new Thickness(0, 2, 0, 6) });
+            var box = new Border { Background = (Brush)Resources["Well"], CornerRadius = new CornerRadius(9), Padding = new Thickness(2) };
+            var grid = new UniformGrid { Rows = 1, Columns = values.Length };
+            var buttons = new List<RadioButton>();
+            for (int i = 0; i < values.Length; i++)
+            {
+                T v = values[i];
+                var rb = new RadioButton { Content = names[i], Style = (Style)Resources["Segment"], GroupName = key };
+                rb.Checked += delegate { if (!syncing) set(v); };
+                grid.Children.Add(rb);
+                buttons.Add(rb);
+            }
+            box.Child = grid;
+            card.Children.Add(box);
+            var hint = new TextBlock { Foreground = Dim(), FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 10) };
+            card.Children.Add(hint);
+            readers[key] = delegate
+            {
+                T cur = get();
+                for (int i = 0; i < values.Length; i++) buttons[i].IsChecked = EqualityComparer<T>.Default.Equals(values[i], cur);
+            };
+            ctl[key] = box;
+            return hint;
+        }
+
+        void IslandChanged()
+        {
+            if (dock.Island != null) dock.Island.ApplyConfig();
+            readers["islandstate"]();
+            SaveSoon();
+        }
+
+        void OnIslandStatus()
+        {
+            if (islandStatus != null && dock.Island != null) islandStatus.Text = dock.Island.StatusText;
+        }
+
+        /// <summary>Scrolls a card into view (the island's menu opens its own settings).</summary>
+        public void ShowSection(string section)
+        {
+            if (section != "island" || islandCard == null) return;
+            Dispatcher.BeginInvoke(new Action(delegate { if (islandCard != null) islandCard.BringIntoView(); }), DispatcherPriority.Loaded);
         }
 
         // ---------- applying ----------

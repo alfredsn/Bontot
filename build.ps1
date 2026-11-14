@@ -2,11 +2,14 @@
 $ErrorActionPreference = 'Stop'
 $fw  = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
 $wpf = Join-Path $fw 'WPF'
+$winmd = Join-Path $env:WINDIR 'System32\WinMetadata'
 $root = $PSScriptRoot
 New-Item -ItemType Directory -Force (Join-Path $root 'bin') | Out-Null
 $refs = @(
   "$wpf\PresentationFramework.dll", "$wpf\PresentationCore.dll", "$wpf\WindowsBase.dll",
-  "$fw\System.Xaml.dll", "$fw\System.dll", "$fw\System.Core.dll"
+  "$fw\System.Xaml.dll", "$fw\System.dll", "$fw\System.Core.dll",
+  # Windows Runtime (media island: now playing): metadata that ships with Windows 10 and 11, no SDK needed
+  "$fw\System.Runtime.dll", "$fw\System.Runtime.InteropServices.WindowsRuntime.dll", "$winmd\Windows.Foundation.winmd", "$winmd\Windows.Media.winmd", "$winmd\Windows.Storage.winmd"
 ) | ForEach-Object { "/r:$_" }
 $src = Get-ChildItem (Join-Path $root 'src') -Filter *.cs | ForEach-Object { $_.FullName }
 & "$fw\csc.exe" /nologo /target:winexe /platform:anycpu /codepage:65001 /optimize+ /warn:4 `

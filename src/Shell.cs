@@ -283,6 +283,41 @@ namespace Bontot
         }
     }
 
+    /// <summary>Is something full screen (a video, a game, a slideshow)? Measured on this machine:
+    ///   Edge/Chrome video full screen  -> maximized, covers the monitor, no caption, no resize frame
+    ///   VS Code / Edge just maximized  -> covers the monitor too (the dock hides the taskbar), but keeps caption + resize frame
+    /// so "maximized" says nothing; the missing caption and frame do. Exclusive-mode games and presentation mode
+    /// come from Windows itself.</summary>
+    internal static class FullScreen
+    {
+        const long WS_THICKFRAME = 0x00040000L;
+        const int QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4;
+        [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+
+        public static bool Window(IntPtr fg, RECT mon)
+        {
+            if (fg == IntPtr.Zero) return false;
+            string cls = Tracker.ClassOf(fg);
+            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd") return false;
+            RECT r;
+            if (!Native.GetWindowRect(fg, out r)) return false;
+            if (r.Left > mon.Left || r.Top > mon.Top || r.Right < mon.Right || r.Bottom < mon.Bottom) return false;
+            long style = Native.GetWindowLongPtr(fg, Native.GWL_STYLE).ToInt64();
+            return (style & Native.WS_CAPTION) != Native.WS_CAPTION && (style & WS_THICKFRAME) == 0;
+        }
+
+        /// <summary>A Direct3D game in exclusive full screen, or Windows presentation mode.</summary>
+        public static bool SystemSays()
+        {
+            try
+            {
+                int s;
+                return SHQueryUserNotificationState(out s) == 0 && (s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE);
+            }
+            catch (Exception) { return false; }
+        }
+    }
+
     internal static class WindowCtl
     {
         public static void Activate(IntPtr h)
