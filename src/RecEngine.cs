@@ -235,6 +235,7 @@ namespace Bontot
             string fragment = Path.Combine(Path.GetDirectoryName(finalOut), Path.GetFileNameWithoutExtension(finalOut) + ".recording.mp4");
             Log("recording to " + finalOut);
             RecVideo video = null;
+            RecIso iso = null;
             Thread vThread = null;
             RecJob vjob = job.Clone();
             vjob.Out = fragment;
@@ -260,11 +261,17 @@ namespace Bontot
                     if (delay > 0) Log("microphone placed " + delay / 10000 + " ms later to match the camera");
                     audio.Attach(video.Writer, delay);
                 }
+                if (job.CameraIso && camera != null)
+                {
+                    RecVideo v = video;
+                    iso = RecIso.TryStart(job, RecIso.NameFor(finalOut), delegate { return v.Camera; }, clock, Log);
+                }
                 vThread = new Thread(video.Run) { Name = "Bontot.Recorder.Video", IsBackground = true, Priority = ThreadPriority.AboveNormal };
                 vThread.SetApartmentState(ApartmentState.MTA);
                 if (ctl.Go != null && !WaitForGo(ctl, camera, audio, clock))
                 {
                     Log("cancelled before the start");
+                    if (iso != null) { string f = iso.File; iso.Dispose(); iso = null; try { File.Delete(f); } catch (Exception) { } }
                     video.Dispose();
                     video = null;
                     try { File.Delete(fragment); } catch (Exception) { }
@@ -328,15 +335,24 @@ namespace Bontot
                 video.Writer.Finish();
                 video.Dispose();
                 video = null;
+                bool camFile = false;
+                if (iso != null)
+                {
+                    camFile = iso.Finish();
+                    Log("camera file: " + iso.Frames + " frames" + (iso.Mismatched > 0 ? ", " + iso.Mismatched + " skipped (another camera size)" : "") + (camFile ? ", saved " + iso.File : ", nothing written"));
+                    iso.Dispose();
+                    iso = null;
+                }
 
                 string saved = Finish(fragment, finalOut, job.Remux);
-                string note = why ?? audio.Warning;
+                string note = why ?? audio.Warning ?? (camFile ? "The camera is also saved on its own, next to it" : null);
                 Report(ctl.Report, "saved " + saved + (note != null ? "\n" + note : ""));
                 Log("saved " + saved);
                 return 0;
             }
             finally
             {
+                if (iso != null) { try { iso.Finish(); iso.Dispose(); } catch (Exception) { } }
                 if (video != null) { try { video.RequestStop(); if (vThread != null) vThread.Join(3000); video.Dispose(); } catch (Exception) { } }
                 RecNative.SetThreadExecutionState(RecNative.EsContinuous);
                 RecNative.timeEndPeriod(1);

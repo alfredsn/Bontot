@@ -312,6 +312,7 @@ namespace Bontot
             string cam = RecCameraLink();
             j["camera"] = Config.RecCam && cam != null ? cam : "";
             j["camheight"] = Config.RecCamHeight.ToString(CultureInfo.InvariantCulture);
+            j["camiso"] = Config.RecCamIso ? "1" : "0";
             j["syncms"] = Config.RecSyncMs.ToString(CultureInfo.InvariantCulture);
             j["layout"] = RecLayoutText.Write(RecEffective());
             if (recMode == 1 && recWin != IntPtr.Zero) j["window"] = recWin.ToInt64().ToString(CultureInfo.InvariantCulture);
@@ -501,6 +502,7 @@ namespace Bontot
                 if (discard)
                 {
                     try { File.Delete(saved); } catch (Exception ex) { Program.Log(ex); }
+                    try { string cam = RecIso.NameFor(saved); if (File.Exists(cam)) File.Delete(cam); } catch (Exception ex) { Program.Log(ex); }
                     ShowHint("Screen recording", "Deleted", 2000, RecIndex());
                     return;
                 }
@@ -1025,6 +1027,8 @@ namespace Bontot
             }
             m.Items.Add(count);
             RecItem(m, m, "Keep the dock out of the video", null, Config.RecHideDock, delegate { Config.RecHideDock = !Config.RecHideDock; Config.SaveSettings(); });
+            RecItem(m, m, "Save the camera as its own file too", null, Config.RecCamIso, delegate { Config.RecCamIso = !Config.RecCamIso; Config.SaveSettings(); RecConfigure(); })
+                .ToolTip = "The whole camera picture, next to the recording, for editing";
             RecItem(m, m, "Separate sound tracks", null, Config.RecTracks, delegate { Config.RecTracks = !Config.RecTracks; Config.SaveSettings(); RecConfigure(); })
                 .ToolTip = "Also puts the computer's sound and the microphone on tracks of their own, for editing";
             m.Items.Add(new Separator());

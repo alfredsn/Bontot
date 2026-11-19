@@ -192,6 +192,7 @@ namespace Bontot
                 MF.SetPair(vIn, MF.PixelAspect, 1, 1);
                 MF.Set(vIn, MF.InterlaceMode, 2);
                 MF.Set(vIn, MF.AllSamplesIndependent, 1);
+                if (!nv12) MF.Set(vIn, MF.DefaultStride, (uint)(w * 4));   // top-down rows (RGB is bottom-up unless said)
                 Colour(vIn, nv12);
                 if (tuned)
                 {

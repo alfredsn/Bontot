@@ -1081,6 +1081,7 @@ namespace Bontot
             ToggleRow(card, "reccam", "Camera in the recording", "Choose the camera, where it goes and its shape in the recording bar", () => Config.RecCam, v => { Config.RecCam = v; changed(); });
             SegmentRow(card, "reccamh", "Camera quality", new[] { 720, 1080 }, new[] { "720p", "1080p" }, () => Config.RecCamHeight, v => { Config.RecCamHeight = v; changed(); })
                 .Text = "1080p looks better when the camera is large; 720p is lighter on older computers.";
+            ToggleRow(card, "reccamiso", "Save the camera as its own file too", "The whole camera picture as “… (Camera).mp4”, starting at the same moment, for editing", () => Config.RecCamIso, v => { Config.RecCamIso = v; changed(); });
             SliderRow(card, "recsync", "Lip sync", -200, 400, 10, () => Config.RecSyncMs, v => { Config.RecSyncMs = (int)v; changed(); },
                 v => v == 0 ? "automatic" : (v > 0 ? "voice " + v + " ms later" : "voice " + (-v) + " ms earlier"));
 
