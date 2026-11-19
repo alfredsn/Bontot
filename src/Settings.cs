@@ -680,6 +680,10 @@ namespace Bontot
         {
             ToggleRow(card, "winkeys", "Win+1…9 open dock items", "Follows the dock order; hold Win to see the numbers", () => Config.WinNumberKeys,
                 v => { Config.WinNumberKeys = v; dock.ApplyWinKeys(); SaveSoon(); });
+            ToggleRow(card, "previews", "Window previews", "Rest the pointer on a running app to see its windows live; click one to switch to it", () => Config.Previews,
+                v => { Config.Previews = v; SaveSoon(); });
+            ToggleRow(card, "followscreens", "Follow me to other screens", "With more than one screen, rest the pointer on another screen's dock edge to bring the dock there", () => Config.FollowScreens,
+                v => { Config.FollowScreens = v; SaveSoon(); });
             var auto = ToggleRow(card, "autostart", "Start with Windows", null, () => Config.Autostart, v => { Config.Autostart = v; });
             readers["autostart"] = delegate { auto.IsChecked = Config.Autostart; auto.IsEnabled = !Elevation.TaskInstalledCached; };
             BuildAdmin(card);
@@ -797,7 +801,50 @@ namespace Bontot
             ToggleRow(card, "downloads", "Downloads stack", "Click it to see your newest downloads in a grid", () => Config.ShowDownloads, v => { Config.ShowDownloads = v; Restyle(); });
             ToggleRow(card, "recycle", "Recycle Bin", "Shows when it has items; right-click to empty", () => Config.ShowRecycle, v => { Config.ShowRecycle = v; Restyle(); });
             ToggleRow(card, "quick", "Quick settings", "Wi‑Fi, Bluetooth, microphone, sound and brightness in one click", () => Config.ShowQuick, v => { Config.ShowQuick = v; Restyle(); });
+            ToggleRow(card, "tray", "System tray", "Apps running in the background (VPN, chat, sync): click for the app, right-click for its menu · Win+B. The Windows taskbar keeps its own while it is shown.",
+                () => Config.ShowTray, v => { Config.ShowTray = v; Restyle(); });
+            ToggleRow(card, "record", "Screen recording", "Record the screen, a window or a part of it, with sound · videos go to Videos > Screen Recordings",
+                () => Config.ShowRecord, v => { Config.ShowRecord = v; Restyle(); });
+            ToggleRow(card, "desktops", "Virtual desktops", "Shows the desktop you're on while you have two or more · click for Task view, right-click to switch",
+                () => Config.ShowDesktops, v => { Config.ShowDesktops = v; Restyle(); });
             ToggleRow(card, "clock", "Clock & battery", null, () => Config.ShowClock, v => { Config.ShowClock = v; Restyle(); });
+
+            // folder stacks: listed here to remove; added from the dock or File Explorer
+            card.Children.Add(new TextBlock { Text = "Folder stacks", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 14, 0, 4) });
+            stackList = new StackPanel();
+            card.Children.Add(stackList);
+            card.Children.Add(new TextBlock
+            {
+                Text = "Drop a folder on an empty part of the dock, or right-click a folder in File Explorer and choose “Add to " + Program.Title + " as a stack”. "
+                    + "Drop files on a stack to move them into its folder.",
+                Foreground = Dim(), FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0)
+            });
+            readers["stacks"] = FillStacks;
+        }
+
+        StackPanel stackList;
+
+        void FillStacks()
+        {
+            stackList.Children.Clear();
+            if (Config.Stacks.Count == 0)
+            {
+                stackList.Children.Add(new TextBlock { Text = "None yet", Foreground = Dim(), FontSize = 12 });
+                return;
+            }
+            foreach (string dir in Config.Stacks)
+            {
+                string d = dir;
+                var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
+                var remove = new Button { Content = "Remove", Padding = new Thickness(10, 3, 10, 3) };
+                remove.Click += delegate { dock.RemoveStack(d); };
+                DockPanel.SetDock(remove, System.Windows.Controls.Dock.Right);
+                row.Children.Add(remove);
+                var img = ShellInfo.Icon(d, 32);
+                if (img != null) row.Children.Add(new Image { Source = img, Width = 18, Height = 18, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center });
+                row.Children.Add(new TextBlock { Text = d, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = d });
+                stackList.Children.Add(row);
+            }
         }
 
         void BuildPins(StackPanel card)

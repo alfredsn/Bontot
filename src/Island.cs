@@ -535,7 +535,9 @@ namespace Bontot
                     var bi = new BitmapImage();
                     bi.BeginInit();
                     bi.CacheOption = BitmapCacheOption.OnLoad;
-                    bi.CreateOptions = BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.IgnoreImageCache;
+                    // not IgnoreImageCache: with a stream (no URI) .NET Framework throws "Key cannot be null" for it,
+                    // and the image cache only ever holds images loaded from a URI anyway
+                    bi.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
                     bi.DecodePixelWidth = Math.Max(32, Math.Min(512, px));
                     bi.StreamSource = ms;
                     bi.EndInit();

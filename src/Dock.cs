@@ -287,6 +287,7 @@ namespace Bontot
         internal void Restyle()
         {
             bool keep = shown;
+            ApplyTray();
             Glyphs.Accent = Config.Accent;
             Theme.Apply(Config.Accent);
             ApplyMetrics();
@@ -317,8 +318,9 @@ namespace Bontot
                     if (t.Dot != null) t.Dot.Background = accentBrush;
                     if (t.Badge != null) t.Badge.Background = accentBrush;
                     if (t.Minutes != null) t.Minutes.Foreground = accentBrush;
+                    if (deskNum != null && deskNum.Tag == t && deskNum.Parent is Border) ((Border)deskNum.Parent).Background = accentBrush;
                     if (t.Battery != null) t.Battery.Background = charging ? goodBrush : battPct >= 0 && battPct <= 20 ? lowBrush : accentBrush;
-                    if (t.Kind == "builtin" && t.Icon != null) t.Icon.Source = Glyphs.For(t.Id, t.Id == "recycle" && t.Full);
+                    if (t.Kind == "builtin" && t.Id != "folder" && t.Id != "trayicon" && t.Icon != null) t.Icon.Source = Glyphs.For(t.Id, (t.Id == "recycle" || t.Id == "record") && t.Full);
                     t.Look = null;                // UpdateLook re-applies the accent ring and glow
                 }
                 StartAnim();
@@ -419,7 +421,12 @@ namespace Bontot
             tipKey = null;
         }
 
-        internal void ApplyTaskbarNow() { ApplyTaskbar(IntPtr.Zero); }
+        /// <summary>After "Show the Windows taskbar" changed: the taskbar, and with it who owns the system tray.</summary>
+        internal void ApplyTaskbarNow()
+        {
+            ApplyTaskbar(IntPtr.Zero);
+            if (ApplyTray()) { tileSig = null; Refresh(true); }   // the tray item comes or goes
+        }
 
         /// <summary>Pins changed (settings window or menu): rebuild the tiles.</summary>
         internal void PinsChanged()
@@ -459,6 +466,7 @@ namespace Bontot
             hwnd = new WindowInteropHelper(this).Handle;
             var src = HwndSource.FromHwnd(hwnd);
             src.AddHook(WndProc);
+            SetupDrop();
             dpi = src.CompositionTarget.TransformToDevice.M11;
             BuildShadow();
             SetupBackdrop();
@@ -485,9 +493,12 @@ namespace Bontot
         {
             Refresh(true);
             tipPop.IsOpen = true;
-            winKeys = new WinKeys(Dispatcher, OnWinNumber, OnWinKey, delegate { holdTimer.Stop(); });
+            winKeys = new WinKeys(Dispatcher, OnWinNumber, OnWinKey, delegate { holdTimer.Stop(); }, OnTrayKey);
             winKeys.Enabled = Config.WinNumberKeys;
             winKeys.Start();
+            // system tray: apps register their icons with the dock from now on (see TrayHost)
+            try { ApplyTray(); }
+            catch (Exception ex) { Program.Log(ex); }
             edgeTimer.Start();
             refreshTimer.Start();
             try
@@ -513,6 +524,7 @@ namespace Bontot
         {
             if (msg == Native.WM_MOUSEACTIVATE) { handled = true; return new IntPtr(Native.MA_NOACTIVATE); }
             if (msg == Native.WM_HOTKEY && w.ToInt64() == 1) { handled = true; ToggleKeyboard(); }
+            else if (msg == WM_DROPFILES) { handled = true; OnDropFiles(w); }
             else if (msg == Native.WM_DISPLAYCHANGE) Dispatcher.BeginInvoke(new Action(PlaceOnMonitor), DispatcherPriority.Background);
             else if (msg == WM_SETTINGCHANGE || msg == WM_DWMCOMPOSITIONCHANGED)
                 Dispatcher.BeginInvoke(new Action(delegate { StyleCapsule(); SetupBackdrop(); StartAnim(); }), DispatcherPriority.Background);
@@ -556,7 +568,12 @@ namespace Bontot
         {
             var mi = new MONITORINFO();
             mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
-            Native.GetMonitorInfo(Native.MonitorFromPoint(new POINT(), Native.MONITOR_DEFAULTTOPRIMARY), ref mi);
+            // the screen the dock was led to (follows the pointer), else the main one; a screen that was unplugged falls back
+            if (dockMonitor == IntPtr.Zero || !Native.GetMonitorInfo(dockMonitor, ref mi))
+            {
+                dockMonitor = IntPtr.Zero;
+                Native.GetMonitorInfo(Native.MonitorFromPoint(new POINT(), Native.MONITOR_DEFAULTTOPRIMARY), ref mi);
+            }
             mon = mi.rcMonitor;
             double l = mon.Left / dpi, t = mon.Top / dpi, w = (mon.Right - mon.Left) / dpi, h = (mon.Bottom - mon.Top) / dpi;
             mainLen = Horizontal ? w : h;
@@ -646,20 +663,27 @@ namespace Bontot
             {
                 double mid = mainLen / 2;
                 UpdateHandle(onMon && !fullscreen && v < 56 && Math.Abs(u - mid) < 140);
-                if (fullscreen || !onMon || buttons) { edgeSince = DateTime.MinValue; return; }
+                // a held button: someone selecting text or moving a window along the edge must not get the dock,
+                // but someone carrying files to it (left button, no window move) does, after a longer pause
+                bool carrying = buttons && Down(Native.VK_LBUTTON) && !Down(Native.VK_RBUTTON) && !InMoveSize();
+                if (!onMon && !(buttons && !carrying)) { FollowToScreen(p); return; }   // another screen's dock edge
+                otherSince = DateTime.MinValue;
+                if (fullscreen || !onMon || (buttons && !carrying)) { edgeSince = DateTime.MinValue; return; }
                 // the media island owns the middle of its edge: resting there opens the island, not the dock
                 if (island != null && side == island.Edge && island.Claims(p)) { edgeSince = DateTime.MinValue; return; }
                 bool onHandle = v <= 10 && Math.Abs(u - mid) <= 34;
                 bool atEdge = v <= 1.5 && u >= restStart - 20 && u <= restEnd + 20;
                 if (!onHandle && !atEdge) { edgeSince = DateTime.MinValue; return; }
                 if (edgeSince == DateTime.MinValue) edgeSince = DateTime.UtcNow;
-                if ((DateTime.UtcNow - edgeSince).TotalMilliseconds >= (onHandle ? HandleDelay : EdgeDelay)) Reveal();
+                int delay = onHandle ? HandleDelay : EdgeDelay;
+                if (carrying) delay = Math.Max(delay, 650);
+                if ((DateTime.UtcNow - edgeSince).TotalMilliseconds >= delay) Reveal();
                 return;
             }
 
             bool inside = onMon && InZone(u, v);
             if (inside) StartAnim();
-            if (inside || menuOpen || kbMode || badges || SettingsOpen || pressTile != null || DateTime.UtcNow < hintUntil) { awaySince = DateTime.MinValue; return; }
+            if (inside || menuOpen || kbMode || badges || SettingsOpen || pressTile != null || DateTime.UtcNow < hintUntil || (onMon && OverPreview(p))) { awaySince = DateTime.MinValue; return; }
             if (awaySince == DateTime.MinValue) awaySince = DateTime.UtcNow;
             else if ((DateTime.UtcNow - awaySince).TotalMilliseconds >= 420) Conceal();
         }
@@ -708,6 +732,7 @@ namespace Bontot
             hintUntil = DateTime.MinValue;
             badges = false;
             revealedByHold = false;
+            ClosePreview();
             content.IsHitTestVisible = false;
             if (backdrop != null) backdrop.Hide();   // a blur can't fade; drop it first, the tint fades on its own
             Animate(slide, SlideProperty, HiddenOffset, reducedMotion ? 0 : 210, new CubicEase { EasingMode = EasingMode.EaseIn },
@@ -769,6 +794,7 @@ namespace Bontot
             if (Config.ShowNativeTaskbar) { TaskbarCtl.Show(); return; }
             if (ShellFlyoutOpen(fg)) return;   // Start / Search / Quick Settings need the taskbar while open
             TaskbarCtl.Hide();
+            if (tray != null) tray.Recheck();   // a taskbar that was out may have come in front of the dock's tray
         }
 
         static readonly string[] flyoutHosts = { "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "shellexperiencehost.exe", "shellhost.exe" };
@@ -793,7 +819,7 @@ namespace Bontot
         {
             fullscreen = fs;
             if (island != null) island.SetFullscreen(fs);
-            if (fs) { Conceal(); if (backdrop != null) backdrop.Hide(); tipPop.IsOpen = false; Visibility = Visibility.Hidden; }
+            if (fs) { ClosePreview(); Conceal(); if (backdrop != null) backdrop.Hide(); tipPop.IsOpen = false; Visibility = Visibility.Hidden; }
             else { Visibility = Visibility.Visible; tipPop.IsOpen = true; handleTarget = -1; }
         }
 
@@ -953,6 +979,66 @@ namespace Bontot
             StartAnim();
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct GUITHREADINFO { public int cbSize, flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret; }
+        [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+
+        /// <summary>The front app is moving or sizing a window (title-bar drag, snap).</summary>
+        static bool InMoveSize()
+        {
+            var gi = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };
+            return GetGUIThreadInfo(0, ref gi) && ((gi.flags & 0x2 /* GUI_INMOVESIZE */) != 0 || gi.hwndMoveSize != IntPtr.Zero);
+        }
+
+        // ---------- several screens: the dock goes where the pointer asks for it ----------
+
+        IntPtr dockMonitor, otherMonitor;
+        DateTime otherSince = DateTime.MinValue;
+
+        /// <summary>The pointer rests on the dock's edge of another screen (an outer edge, not one shared with a
+        /// neighbouring screen): after the usual delay the dock moves there and opens, as the macOS Dock does.</summary>
+        void FollowToScreen(POINT p)
+        {
+            edgeSince = DateTime.MinValue;
+            IntPtr hm = Native.MonitorFromPoint(p, 0 /* MONITOR_DEFAULTTONULL */);
+            if (!Config.FollowScreens || hm == IntPtr.Zero) { otherSince = DateTime.MinValue; return; }
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (!Native.GetMonitorInfo(hm, ref mi)) return;
+            RECT r = mi.rcMonitor;
+            POINT beyond = p;
+            bool atEdge;
+            switch (side)
+            {
+                case Side.Right: atEdge = p.X >= r.Right - 2; beyond.X = r.Right + 2; break;
+                case Side.Top: atEdge = p.Y <= r.Top + 1; beyond.Y = r.Top - 3; break;
+                case Side.Bottom: atEdge = p.Y >= r.Bottom - 2; beyond.Y = r.Bottom + 2; break;
+                default: atEdge = p.X <= r.Left + 1; beyond.X = r.Left - 3; break;
+            }
+            // an edge shared with another screen is a doorway, not a wall: the pointer only passes through it
+            if (!atEdge || Native.MonitorFromPoint(beyond, 0) != IntPtr.Zero) { otherSince = DateTime.MinValue; return; }
+            if (hm != otherMonitor || otherSince == DateTime.MinValue) { otherMonitor = hm; otherSince = DateTime.UtcNow; return; }
+            if ((DateTime.UtcNow - otherSince).TotalMilliseconds < Math.Max(Config.RevealDelay, 250)) return;
+            otherSince = DateTime.MinValue;
+            MoveToScreen(hm);
+        }
+
+        void MoveToScreen(IntPtr hm)
+        {
+            try
+            {
+                ClosePreview();
+                CloseStack(); CloseQuick(); CloseTray();
+                dockMonitor = hm;
+                if (fullscreen) SetFullscreen(false);   // full screen was about the other screen; the next check redoes it
+                ParkSlide();
+                PlaceOnMonitor();
+                if (backdrop != null) SetupBackdrop();
+                Refresh(true);
+                if (!fullscreen) Reveal();
+            }
+            catch (Exception ex) { Program.Log(ex); }
+        }
+
         bool PointerInZone()
         {
             POINT p;
@@ -1027,6 +1113,9 @@ namespace Bontot
             if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
             if (island != null) { try { island.Close(); } catch (Exception) { } island = null; }
             try { DisposeQuick(); } catch (Exception ex) { Program.Log(ex); }
+            try { FinishRecordingOnExit(); } catch (Exception ex) { Program.Log(ex); }   // a recording in progress is saved
+            try { DisposeTray(); } catch (Exception ex) { Program.Log(ex); }
+            try { ClosePreview(); } catch (Exception ex) { Program.Log(ex); }   // apps go back to Explorer's tray
             if (sessionNotify) { WTSUnRegisterSessionNotification(hwnd); sessionNotify = false; }
             if (winKeys != null) winKeys.Stop();
             edgeTimer.Stop();

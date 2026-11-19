@@ -83,6 +83,7 @@ namespace Bontot
         void ShowQuick(Tile t, bool keyboard)
         {
             CloseStack();
+            CloseTray();
             QuickServices();
             IntPtr before = kbMode ? prevFg : Native.GetForegroundWindow();
             QuickView view;
@@ -105,6 +106,7 @@ namespace Bontot
 
             menuActed = false;
             menuTile = tiles.IndexOf(t);
+            ClosePreview();
             menuOpen = true;
             var pop = quickPop;
             pop.Closed += delegate

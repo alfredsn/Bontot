@@ -19,19 +19,23 @@ namespace Bontot
         readonly Action<int, bool, bool, bool> onNumber;   // digit, shift, ctrl, alt
         readonly Action<bool> onWin;                       // true = Win went down, false = Win released
         readonly Action onOtherKey;                        // another key pressed while Win is held
+        readonly Action onTray;                            // Win+B (Windows: "focus the notification area")
         readonly bool[] held = new bool[10];
         LowLevelKeyboardProc proc;                         // kept alive for the hook
         IntPtr hook;
         uint threadId;
-        bool winDown;
+        bool winDown, heldB;
         public volatile bool Enabled = true;
+        /// <summary>The dock shows the system tray: Win+B opens it (the hidden taskbar's tray can't be used).</summary>
+        public volatile bool TrayKey;
 
-        public WinKeys(Dispatcher ui, Action<int, bool, bool, bool> onNumber, Action<bool> onWin, Action onOtherKey)
+        public WinKeys(Dispatcher ui, Action<int, bool, bool, bool> onNumber, Action<bool> onWin, Action onOtherKey, Action onTray)
         {
             this.ui = ui;
             this.onNumber = onNumber;
             this.onWin = onWin;
             this.onOtherKey = onOtherKey;
+            this.onTray = onTray;
         }
 
         public void Start()
@@ -54,7 +58,7 @@ namespace Bontot
         public void Restart()
         {
             Stop();
-            winDown = false;
+            winDown = heldB = false;
             for (int i = 0; i < held.Length; i++) held[i] = false;
             Start();
         }
@@ -109,6 +113,22 @@ namespace Bontot
                             }
                         }
                         else if (held[n]) { held[n] = false; return new IntPtr(1); }
+                    }
+                    else if (vk == 0x42 /* B */ && (heldB || (down && winDown && TrayKey)))
+                    {
+                        if (down)
+                        {
+                            if (!Down(Native.VK_LWIN) && !Down(Native.VK_RWIN)) { winDown = false; ui.BeginInvoke(onWin, false); }
+                            else
+                            {
+                                if (!heldB) { ui.BeginInvoke(onOtherKey); ui.BeginInvoke(onTray); }
+                                heldB = true;
+                                Native.keybd_event(MaskKey, 0, 0, UIntPtr.Zero);
+                                Native.keybd_event(MaskKey, 0, Native.KEYEVENTF_KEYUP, UIntPtr.Zero);
+                                return new IntPtr(1);
+                            }
+                        }
+                        else { heldB = false; return new IntPtr(1); }
                     }
                     else if (down && winDown && !injected) ui.BeginInvoke(onOtherKey);
                 }

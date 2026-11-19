@@ -156,6 +156,22 @@ namespace Bontot
             return t;
         }
 
+        /// <summary>A folder stack: the folder's own icon; click shows its newest files (see DockStack).</summary>
+        Tile Folder(string dir)
+        {
+            Tile t;
+            if (tileCache.TryGetValue("f:" + dir, out t)) return t;
+            string name = System.IO.Path.GetFileName(dir);
+            if (string.IsNullOrEmpty(name)) name = dir;   // a drive root
+            t = new Tile { Kind = "builtin", Id = "folder", Name = name, LaunchPath = dir, IconSource = dir, H = S };
+            Face(t, true, S);
+            ImageSource src = ShellInfo.Icon(dir, 96) ?? Glyphs.For("downloads", false);
+            t.Icon.Source = src;
+            t.Icon.Width = t.Icon.Height = Math.Round(S * 0.74);
+            tileCache["f:" + dir] = t;
+            return t;
+        }
+
         static string Initials(string name)
         {
             if (string.IsNullOrEmpty(name)) return "?";
@@ -224,9 +240,9 @@ namespace Bontot
             }
             var pinned = new HashSet<string>();
             foreach (var p in Config.Pins) pinned.Add(p.Key);
-            runningOrder.RemoveAll(k => !groups.ContainsKey(k) || pinned.Contains(k));
+            runningOrder.RemoveAll(k => !groups.ContainsKey(k) || pinned.Contains(k) || HasFixedTile(k));
             foreach (var k in groups.Keys)
-                if (!k.StartsWith("builtin:") && !pinned.Contains(k) && !runningOrder.Contains(k)) runningOrder.Add(k);
+                if (!HasFixedTile(k) && !pinned.Contains(k) && !runningOrder.Contains(k)) runningOrder.Add(k);
 
             var sb = new StringBuilder();
             foreach (var p in Config.Pins) sb.Append(p.Key).Append('|');
@@ -249,6 +265,31 @@ namespace Bontot
             foreach (var t in now)
                 if (t.Launching) FollowLaunch(t, wins, fg, root);
             StartAnim();
+        }
+
+        /// <summary>Windows grouped under a built-in item (File Explorer, Terminal, Settings) belong to that item's tile.
+        /// When the user turned the item off, the app is still shown while it runs, among the running apps
+        /// (before: an open Terminal or Settings window had no place in the dock at all).</summary>
+        static bool HasFixedTile(string key)
+        {
+            switch (key)
+            {
+                case "builtin:explorer": return true;
+                case "builtin:terminal": return Config.ShowTerminal;
+                case "builtin:settings": return Config.ShowSettings;
+            }
+            return false;
+        }
+
+        static string BuiltinName(string id)
+        {
+            switch (id)
+            {
+                case "explorer": return "File Explorer";
+                case "terminal": return "Terminal";
+                case "settings": return "Settings";
+            }
+            return id;
         }
 
         Dictionary<Tile, double> SnapshotCu()
@@ -282,6 +323,7 @@ namespace Bontot
             foreach (var p in Config.Pins) list.Add(App(p.Key, p, p.Name, p.LaunchTarget, p.LaunchTarget));
             foreach (var k in runningOrder)
             {
+                if (k.StartsWith("builtin:")) { list.Add(Builtin(k.Substring(8), BuiltinName(k.Substring(8)))); continue; }   // turned off, but running
                 Tile known;
                 if (tileCache.TryGetValue("a:" + k, out known)) { known.Pin = null; list.Add(known); continue; }   // no file reads for a tile that exists
                 var w = groups[k][0];
@@ -289,13 +331,24 @@ namespace Bontot
                 string name = w.Aumid != null ? w.Title : ShellInfo.FriendlyName(w.ExePath, w.Title);
                 list.Add(App(k, null, name, src, src));
             }
-            bool any = Config.ShowTerminal || Config.ShowSettings || Config.ShowDownloads || Config.ShowRecycle || Config.ShowQuick || Config.ShowClock;
+            bool any = Config.ShowTerminal || Config.ShowSettings || Config.ShowDownloads || Config.ShowRecycle || Config.ShowQuick || Config.ShowClock || TrayWanted || Config.Stacks.Count > 0 || DesktopsWanted || Config.ShowRecord || Recording;
             if (any) list.Add(Sep(1));
             if (Config.ShowTerminal) list.Add(Builtin("terminal", "Terminal"));
             if (Config.ShowSettings) list.Add(Builtin("settings", "Settings"));
+            if (DesktopsWanted) list.Add(DesktopsTile()); else deskTile = null;   // two or more virtual desktops
             if (Config.ShowDownloads) list.Add(Builtin("downloads", "Downloads"));
+            foreach (var d in Config.Stacks) list.Add(Folder(d));   // folder stacks sit next to Downloads
             recycleTile = Config.ShowRecycle ? Builtin("recycle", "Recycle Bin") : null;
             if (recycleTile != null) list.Add(recycleTile);
+            if (Config.ShowRecord || Recording) list.Add(RecordTile()); else recTile = null;   // stays while a recording runs
+            // tray icons the user put right in the dock (System tray menu → Customize icons), while their app runs
+            var trayPinned = TrayWanted ? PinnedTrayIcons() : new List<TrayIcon>();
+            var tsig = new StringBuilder();
+            foreach (var ic in trayPinned) { list.Add(TrayIconTile(ic)); tsig.Append(ic.Ident).Append('|'); }
+            trayTileSig = tsig.ToString();
+            trayTile = TrayWanted ? Builtin("tray", "System tray") : null;   // where the taskbar has its notification area
+            if (trayTile != null) list.Add(trayTile);
+            else CloseTray();
             if (Config.ShowQuick) list.Add(Builtin("quick", "Quick settings"));   // next to the clock, like the Windows system tray
             else CloseQuick();
             clockTile = Config.ShowClock ? Clock() : null;
@@ -358,6 +411,7 @@ namespace Bontot
             u += PadY;
             foreach (var t in tiles) { t.Rest = u + t.H / 2; u += t.H + Gap; }
             if (!shown && !animating) { capStart = restStart; capEnd = restEnd; }
+            UpdateTrayAnchor();
         }
 
         double SlotLength(Tile t, double grow)
@@ -463,6 +517,11 @@ namespace Bontot
             int newHot = -1;
             if (dragging) newHot = tiles.IndexOf(dragTile);   // the dock lies flat while an app is carried along it
             else if (menuOpen && menuTile >= 0 && menuTile < tiles.Count) { focusU = tiles[menuTile].Rest; prox = 1; newHot = menuTile; }
+            else if (!inZone && prevTile != null && OverPreview(p) && tiles.IndexOf(prevTile) >= 0)
+            {
+                newHot = tiles.IndexOf(prevTile);   // on its window previews: the app stays raised
+                focusU = prevTile.Rest; prox = 1; busy = true;
+            }
             else if (inZone)
             {
                 double far = EdgeX + CapW;
@@ -588,7 +647,7 @@ namespace Bontot
             string look = (t.Active ? "a" : "-") + (focus ? "f" : "-") + (ring ? "r" : "-");
             if (look == t.Look) return;
             t.Look = look;
-            bool app = t.Kind == "app";
+            bool app = t.Kind == "app" || t.Id == "folder" || t.Id == "trayicon";
             t.Face.BorderBrush = ring ? accentBrush : (app ? appEdge : glyphEdge);
             t.Face.BorderThickness = new Thickness(ring ? 1.5 : 1);
             t.Face.Effect = focus ? (t.Active ? glowStrong : glowHover) : (t.Active ? glowActive : null);
@@ -639,14 +698,16 @@ namespace Bontot
             DateTime now = DateTime.UtcNow;
             string title = null, sub = null, cap = null;
             Rect anchor = Rect.Empty;
-            bool waiting = false;
-            if (shown && now < hintUntil)
+            bool waiting = false, prevWait;
+            bool previewing = UpdatePreview(now, out prevWait);   // window previews replace the tooltip
+            if (previewing || prevWait) waiting = true;
+            if (!previewing && shown && now < hintUntil)
             {
                 title = hintTitle; sub = hintSub;
                 anchor = hintTile >= 0 && hintTile < tiles.Count ? tiles[hintTile].Box : WinRect(capStart, capEnd - capStart, EdgeX, CapW);
                 waiting = true;   // keep animating so the hint expires on time
             }
-            else if (shown && !menuOpen && pressTile == null && hot >= 0 && hot < tiles.Count && !tiles[hot].IsSep)
+            else if (!previewing && shown && !menuOpen && pressTile == null && hot >= 0 && hot < tiles.Count && !tiles[hot].IsSep)
             {
                 bool warm = tipVisible || (now - tipGone).TotalMilliseconds < 600;
                 if (kbMode || warm || (now - hotSince).TotalMilliseconds >= 220)
@@ -727,11 +788,17 @@ namespace Bontot
             {
                 case "start": sub = "Right-click for quick actions"; return;
                 case "quick": sub = QuickTip(); return;
+                case "tray": sub = TrayTip(); return;
+                case "trayicon": TrayTileTip(t, out title, out sub); return;
+                case "desktops": sub = DesktopsTip(); return;
+                case "record": sub = RecordTip(); return;
                 case "recycle": sub = recycleItems > 0 ? Plural(recycleItems, "item") : "Empty"; return;
                 case "downloads":
+                case "folder":
                     {
-                        var newest = DownloadsFolder.Newest(1, false);
-                        sub = newest.Count == 0 ? "Click to see your newest files" : "Newest: " + newest[0].Name + " · " + DownloadsFolder.Ago(newest[0].When);
+                        var newest = DownloadsFolder.Newest(StackDir(t), 1, false);
+                        sub = newest.Count == 0 ? "Click to see its newest files" : "Newest: " + newest[0].Name + " · " + DownloadsFolder.Ago(newest[0].When);
+                        if (t.Id == "folder") cap = (cap == null ? "" : cap + " · ") + "Stack";
                         return;
                     }
                 case "clock":
@@ -749,6 +816,8 @@ namespace Bontot
 
         void UpdateStatus(bool full)
         {
+            if (Config.ShowDesktops) UpdateDesktops(full);
+            else deskCount = 0;
             if (clockTile != null)
             {
                 DateTime now = DateTime.Now;

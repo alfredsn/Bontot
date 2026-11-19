@@ -84,8 +84,47 @@ namespace Bontot
                 case "recycle": return Recycle(alt);
                 case "downloads": return Downloads();
                 case "quick": return Quick();
+                case "tray": return Tray();
+                case "desktops": return Desktops();
+                case "record": return Record(alt);
             }
             return null;
+        }
+
+        /// <summary>System tray: the taskbar's "show hidden icons" chevron (accent) over a tray holding three small icons.</summary>
+        static ImageSource Tray()
+        {
+            var g = New();
+            Bloom(g, 12, 6.8, 7.5, 0.5);
+            Line(g, Stroke(AccentFill(), 2.1), G("M7.6 8.6L12 4.4L16.4 8.6"));
+            Fill(g, BaseFill(), new RectangleGeometry(new Rect(2.8, 11.2, 18.4, 9.3), 3.2, 3.2));
+            var dot = Solid(Alpha(Groove, 0.8));
+            Fill(g, dot, new EllipseGeometry(new Point(7.4, 15.85), 1.75, 1.75));
+            Fill(g, AccentFill(), new EllipseGeometry(new Point(12, 15.85), 1.75, 1.75));
+            Fill(g, dot, new EllipseGeometry(new Point(16.6, 15.85), 1.75, 1.75));
+            return Done(g);
+        }
+
+        /// <summary>Virtual desktops: a screen behind another (accent), like Task View's icon.</summary>
+        static ImageSource Desktops()
+        {
+            var g = New();
+            Bloom(g, 14.5, 14.5, 8, 0.45);
+            Fill(g, BaseFill(), new RectangleGeometry(new Rect(2.6, 3.4, 13.6, 10.4), 2.2, 2.2));
+            g.Children.Add(new GeometryDrawing(AccentFill(), Stroke(Solid(Alpha(Groove, 0.9)), 1.2), new RectangleGeometry(new Rect(7.8, 9.8, 13.6, 10.4), 2.2, 2.2)));
+            return Done(g);
+        }
+
+        /// <summary>Screen recording: a ring with a red dot; while recording (<paramref name="stop"/>) a red stop square.</summary>
+        static ImageSource Record(bool stop)
+        {
+            var g = New();
+            Bloom(g, 12, 12, 8, stop ? 0.6 : 0.4);
+            g.Children.Add(new GeometryDrawing(null, Stroke(BaseFill(), 1.9), new EllipseGeometry(new Point(12, 12), 8.4, 8.4)));
+            var red = Linear(Color.FromRgb(0xFF, 0x7A, 0x7F), Color.FromRgb(0xE5, 0x48, 0x4D), new Point(0, 0), new Point(0, 1));
+            if (stop) Fill(g, red, new RectangleGeometry(new Rect(8.2, 8.2, 7.6, 7.6), 1.8, 1.8));
+            else Fill(g, red, new EllipseGeometry(new Point(12, 12), 4.9, 4.9));
+            return Done(g);
         }
 
         static ImageSource Start()

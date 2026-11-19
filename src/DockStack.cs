@@ -31,8 +31,8 @@ namespace Bontot
             { ".crdownload", ".part", ".partial", ".download", ".tmp", ".opdownload", ".!ut", ".aria2" };
 
         static string path;
-        static List<StackEntry> cache;
-        static DateTime cacheAt = DateTime.MinValue;
+        static readonly Dictionary<string, List<StackEntry>> cache = new Dictionary<string, List<StackEntry>>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, DateTime> cacheAt = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         public static string LastError { get; private set; }
 
         public static string Path
@@ -57,22 +57,27 @@ namespace Bontot
         }
 
         /// <summary>Newest first. fresh = false may reuse a listing up to 3 s old (tooltips).</summary>
-        public static List<StackEntry> Newest(int max, bool fresh)
+        public static List<StackEntry> Newest(int max, bool fresh) { return Newest(Path, max, fresh); }
+
+        /// <summary>The newest entries of any folder (folder stacks), newest first.</summary>
+        public static List<StackEntry> Newest(string dir, int max, bool fresh)
         {
-            if (!fresh && cache != null && (DateTime.UtcNow - cacheAt).TotalSeconds < 3)
-                return cache.GetRange(0, Math.Min(max, cache.Count));
+            List<StackEntry> hit;
+            DateTime at;
+            if (!fresh && cache.TryGetValue(dir, out hit) && cacheAt.TryGetValue(dir, out at) && (DateTime.UtcNow - at).TotalSeconds < 3)
+                return hit.GetRange(0, Math.Min(max, hit.Count));
             var all = new List<StackEntry>();
             LastError = null;
             try
             {
-                foreach (var fi in new DirectoryInfo(Path).EnumerateFileSystemInfos())
+                foreach (var fi in new DirectoryInfo(dir).EnumerateFileSystemInfos())
                 {
                     try
                     {
                         if ((fi.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0) continue;
-                        bool dir = (fi.Attributes & FileAttributes.Directory) != 0;
-                        if (!dir && (partial.Contains(fi.Extension) || fi.Name.StartsWith("~$") || fi.Name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))) continue;
-                        all.Add(new StackEntry { Path = fi.FullName, Name = fi.Name, IsDir = dir, Size = dir ? -1 : ((FileInfo)fi).Length, When = fi.CreationTimeUtc });
+                        bool isDir = (fi.Attributes & FileAttributes.Directory) != 0;
+                        if (!isDir && (partial.Contains(fi.Extension) || fi.Name.StartsWith("~$") || fi.Name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))) continue;
+                        all.Add(new StackEntry { Path = fi.FullName, Name = fi.Name, IsDir = isDir, Size = isDir ? -1 : ((FileInfo)fi).Length, When = fi.CreationTimeUtc });
                     }
                     catch (Exception) { }   // a single unreadable entry must not hide the rest
                 }
@@ -80,8 +85,9 @@ namespace Bontot
             catch (Exception ex) { LastError = ex.Message; }
             all.Sort((a, b) => b.When.CompareTo(a.When));
             if (all.Count > 60) all.RemoveRange(60, all.Count - 60);
-            cache = all;
-            cacheAt = DateTime.UtcNow;
+            if (cache.Count > 16) { cache.Clear(); cacheAt.Clear(); }
+            cache[dir] = all;
+            cacheAt[dir] = DateTime.UtcNow;
             return all.GetRange(0, Math.Min(max, all.Count));
         }
 
@@ -172,7 +178,8 @@ namespace Bontot
         }
     }
 
-    /// <summary>The Downloads stack: a grid of the newest downloads that opens from the dock, like a macOS stack.</summary>
+    /// <summary>Stacks: a grid of a folder's newest files that opens from the dock, like a macOS stack.
+    /// The Downloads item is one; any folder can be added as another (drop it on the dock, or "Add to Bontot" in File Explorer).</summary>
     internal partial class DockWindow
     {
         const int StackMax = 30, StackCols = 4;
@@ -211,11 +218,13 @@ namespace Bontot
 
         void ShowStack(Tile t, bool keyboard)
         {
+            CloseTray();
             IntPtr before = kbMode ? prevFg : Native.GetForegroundWindow();
-            var entries = DownloadsFolder.Newest(StackMax, true);
+            string dir = StackDir(t);
+            var entries = DownloadsFolder.Newest(dir, StackMax, true);
             var cells = new List<FrameworkElement>();
             Button open;
-            var card = StackCard(entries, DownloadsFolder.LastError, cells, out open);
+            var card = StackCard(t.Id == "folder" ? t.Name : "Downloads", dir, entries, DownloadsFolder.LastError, cells, out open);
 
             stackPop = new Popup
             {
@@ -233,6 +242,7 @@ namespace Bontot
 
             menuActed = false;
             menuTile = tiles.IndexOf(t);
+            ClosePreview();
             menuOpen = true;
             var pop = stackPop;
             pop.Closed += delegate
@@ -266,8 +276,11 @@ namespace Bontot
             StartAnim();
         }
 
+        /// <summary>The folder a stack tile shows.</summary>
+        static string StackDir(Tile t) { return t.Id == "folder" ? t.LaunchPath : DownloadsFolder.Path; }
+
         /// <summary>The stack's card: header, grid of files (or an empty / error state) and the folder link.</summary>
-        internal Border StackCard(List<StackEntry> entries, string error, List<FrameworkElement> cells, out Button open)
+        internal Border StackCard(string title, string dir, List<StackEntry> entries, string error, List<FrameworkElement> cells, out Button open)
         {
             Brush accent = Glyphs.Solid(Glyphs.Accent), ink = Hex(0xFFEEF2FF), dim = Hex(0xFF8A96B8);
 
@@ -277,19 +290,21 @@ namespace Bontot
             count.Text = entries.Count == 0 ? "" : entries.Count >= StackMax ? "Newest " + StackMax : Plural(entries.Count, "item");
             DockPanel.SetDock(count, System.Windows.Controls.Dock.Right);
             head.Children.Add(count);
-            head.Children.Add(new TextBlock { Text = "Downloads", Foreground = ink, FontSize = 14, FontWeight = FontWeights.SemiBold });
+            head.Children.Add(new TextBlock { Text = title, Foreground = ink, FontSize = 14, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 260 });
 
             // ---- footer: open the folder ----
             open = new Button { Content = "Open in File Explorer", Focusable = true, Cursor = Cursors.Hand, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(2, 8, 0, 0) };
             open.Template = LinkTemplate(accent);
-            open.Click += delegate { menuActed = true; CloseStack(); ShellOpen(DownloadsFolder.Path, null); };
+            open.Click += delegate { menuActed = true; CloseStack(); ShellOpen(dir, null); };
 
             // ---- body ----
             FrameworkElement body;
+            bool downloads = string.Equals(dir, DownloadsFolder.Path, StringComparison.OrdinalIgnoreCase);
             if (error != null)
-                body = EmptyState("Can't read the Downloads folder", error, dim, ink);
+                body = EmptyState(Directory.Exists(dir) ? "Can't read " + title : title + " is gone", error, dim, ink);
             else if (entries.Count == 0)
-                body = EmptyState("No downloads yet", "Files you download will show up here.", dim, ink);
+                body = EmptyState(downloads ? "No downloads yet" : title + " is empty",
+                    downloads ? "Files you download will show up here." : "Drop files on its icon in the dock to move them here.", dim, ink);
             else
             {
                 var wrap = new WrapPanel { Width = StackCols * CellW, ItemWidth = CellW, ItemHeight = CellH };

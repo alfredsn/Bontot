@@ -107,6 +107,13 @@ namespace Bontot
         public static int JumpItems = 6;         // recent items per jump-list category (0 = no jump lists)
         public static bool ShowTerminal = true, ShowSettings = true, ShowRecycle = true, ShowClock = true, ShowDownloads = true;
         public static bool ShowQuick = true;    // Quick settings tile: Wi-Fi, Bluetooth, microphone, sound, brightness
+        public static bool ShowDesktops = true;
+        public static bool ShowRecord = true;    // Screen recording item
+        public static bool RecSound = true, RecMic, RecPointer = true;
+        public static int RecFps = 60;  // Desktops item while there are two or more virtual desktops
+        public static bool ShowTray = true;     // System tray tile: icons of background apps (the taskbar's notification area)
+        public static bool Previews = true;
+        public static bool FollowScreens = true; // with several screens: the dock moves to the screen whose edge the pointer rests on     // live window pictures when the pointer rests on a running app
         public static bool ExplorerMenu = true;  // "Pin to Bontot" in File Explorer's right-click menu
         // ---- media island ----
         public static IslandMode IslandShow = IslandMode.Smart;
@@ -116,6 +123,37 @@ namespace Bontot
         public static bool IslandHidePaused = true;   // goes away 30 s after playback pauses
         public static bool FirstRun, Migrated;
         public static List<Pin> Pins = new List<Pin>();
+        public static List<string> Stacks = new List<string>();
+        public static List<string> TrayHidden = new List<string>(), TrayPins = new List<string>();   // tray icons by TrayIcon.Ident   // folders shown as stacks in the dock (like Downloads)
+
+        /// <summary>Adds a folder stack unless it is in the dock already; false = it was.</summary>
+        public static bool AddStack(string dir)
+        {
+            dir = NormalizeDir(dir);
+            if (dir == null) return false;
+            foreach (var s in Stacks) if (string.Equals(s, dir, StringComparison.OrdinalIgnoreCase)) return false;
+            Stacks.Add(dir);
+            return true;
+        }
+
+        static List<string> IdentList(string v)
+        {
+            var l = new List<string>();
+            foreach (string s in v.Split('|')) { string t = s.Trim(); if (t.Length > 0 && !l.Contains(t)) l.Add(t); }
+            return l;
+        }
+
+        public static string NormalizeDir(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return null;
+            try
+            {
+                dir = Path.GetFullPath(dir.Trim().Trim('"'));
+                if (dir.Length > 3) dir = dir.TrimEnd(Path.DirectorySeparatorChar);
+                return dir.IndexOf('|') >= 0 ? null : dir;   // '|' separates the folders in settings.ini (and no path can hold one)
+            }
+            catch (Exception) { return null; }
+        }
 
         static readonly string[] DefaultPins =
         {
@@ -183,8 +221,9 @@ namespace Bontot
             Accent = Color.FromRgb(0x5C, 0xC8, 0xFF);
             Tint = Color.FromRgb(0x12, 0x16, 0x26);
             Glass = 0.7; IconSize = 29; Grow = 0.45; Gap = 7; Pad = 7; Outline = true; Blur = true; Radius = 1;
-            RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false; ExplorerMenu = true;
-            ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = ShowQuick = true;
+            RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false; ExplorerMenu = true; Previews = true; FollowScreens = true;
+            ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = ShowQuick = ShowTray = ShowDesktops = ShowRecord = true;
+            RecSound = RecPointer = true; RecMic = false; RecFps = 60;
             IslandShow = IslandMode.Smart; IslandWhere = IslandPlace.Auto;
             IslandHover = IslandPeek = IslandHidePaused = true;
         }
@@ -214,10 +253,25 @@ namespace Bontot
                         case "radius": Radius = Clamp(Num(v), 0.15, 1); break;
                         case "showdownloads": ShowDownloads = IsTrue(v); break;
                         case "showquick": ShowQuick = IsTrue(v); break;
+                        case "showtray": ShowTray = IsTrue(v); break;
+                        case "showdesktops": ShowDesktops = IsTrue(v); break;
+                        case "showrecord": ShowRecord = IsTrue(v); break;
+                        case "recsound": RecSound = IsTrue(v); break;
+                        case "recmic": RecMic = IsTrue(v); break;
+                        case "recpointer": RecPointer = IsTrue(v); break;
+                        case "recfps": RecFps = Num(v) >= 45 ? 60 : 30; break;
                         case "revealdelay": RevealDelay = (int)Clamp(Num(v), 0, 2000); break;
                         case "jumpitems": JumpItems = (int)Clamp(Num(v), 0, 15); break;
                         case "shownativetaskbar": ShowNativeTaskbar = IsTrue(v); break;
                         case "winnumberkeys": WinNumberKeys = IsTrue(v); break;
+                        case "previews": Previews = IsTrue(v); break;
+                        case "followscreens": FollowScreens = IsTrue(v); break;
+                        case "trayhidden": TrayHidden = IdentList(v); break;
+                        case "traypins": TrayPins = IdentList(v); break;
+                        case "stacks":
+                            Stacks = new List<string>();
+                            foreach (string d in v.Split('|')) { string n = NormalizeDir(d); if (n != null && !Stacks.Exists(x => string.Equals(x, n, StringComparison.OrdinalIgnoreCase))) Stacks.Add(n); }
+                            break;
                         case "showterminal": ShowTerminal = IsTrue(v); break;
                         case "showsettings": ShowSettings = IsTrue(v); break;
                         case "showrecycle": ShowRecycle = IsTrue(v); break;
@@ -262,6 +316,10 @@ namespace Bontot
             sb.AppendLine("showNativeTaskbar=" + Bool(ShowNativeTaskbar));
             sb.AppendLine("# winNumberKeys: Win+1..9/0 open the dock items in order (Start and the clock are not counted)");
             sb.AppendLine("winNumberKeys=" + Bool(WinNumberKeys));
+            sb.AppendLine("# previews: live pictures of an app's windows when the pointer rests on it");
+            sb.AppendLine("previews=" + Bool(Previews));
+            sb.AppendLine("# followScreens: with more than one screen, the dock moves to the screen whose dock edge the pointer rests on");
+            sb.AppendLine("followScreens=" + Bool(FollowScreens));
             sb.AppendLine("# explorerMenu: \"Pin to Bontot\" when you right-click an app or shortcut in File Explorer");
             sb.AppendLine("explorerMenu=" + Bool(ExplorerMenu));
             sb.AppendLine("# built-in items");
@@ -271,6 +329,21 @@ namespace Bontot
             sb.AppendLine("showClock=" + Bool(ShowClock));
             sb.AppendLine("showDownloads=" + Bool(ShowDownloads));
             sb.AppendLine("showQuick=" + Bool(ShowQuick));
+            sb.AppendLine("# showTray: the system tray (icons of apps running in the background) in the dock; off while showNativeTaskbar is on");
+            sb.AppendLine("showTray=" + Bool(ShowTray));
+            sb.AppendLine("# showDesktops: the virtual desktops item (shows while there are two or more)");
+            sb.AppendLine("showDesktops=" + Bool(ShowDesktops));
+            sb.AppendLine("# screen recording item; recordings go to Videos > Screen Recordings. recFps = 30 or 60");
+            sb.AppendLine("showRecord=" + Bool(ShowRecord));
+            sb.AppendLine("recSound=" + Bool(RecSound));
+            sb.AppendLine("recMic=" + Bool(RecMic));
+            sb.AppendLine("recPointer=" + Bool(RecPointer));
+            sb.AppendLine("recFps=" + RecFps);
+            sb.AppendLine("# trayHidden: tray icons kept out of the System tray panel; trayPins: tray icons shown right in the dock (set from the tray item's menu)");
+            sb.AppendLine("trayHidden=" + string.Join("|", TrayHidden));
+            sb.AppendLine("trayPins=" + string.Join("|", TrayPins));
+            sb.AppendLine("# stacks: folders shown as stacks in the dock, separated by |");
+            sb.AppendLine("stacks=" + string.Join("|", Stacks));
             sb.AppendLine("# media island: what is playing. islandMode = off, ondemand, smart (steps aside while the playing app is in front) or always;");
             sb.AppendLine("# islandPosition = auto (top, or bottom when the dock is on top), top or bottom; islandHover = opens when the pointer rests on it,");
             sb.AppendLine("# islandPeek = opens briefly for each new track, islandHidePaused = hides 30 s after playback pauses");
@@ -394,7 +467,8 @@ namespace Bontot
         static readonly string[] Roots =
         {
             @"Software\Classes\SystemFileAssociations\.exe\shell\",
-            @"Software\Classes\SystemFileAssociations\.lnk\shell\"
+            @"Software\Classes\SystemFileAssociations\.lnk\shell\",
+            @"Software\Classes\Directory\shell\"
         };
 
         /// <summary>Adds the menu entry (pointing at this exe) or removes it.</summary>
@@ -402,9 +476,11 @@ namespace Bontot
         {
             try
             {
-                string label = "Pin to " + Config.AppName, command = "\"" + Config.ExePath + "\" --pin \"%1\"";
+                string command = "\"" + Config.ExePath + "\" --pin \"%1\"";
                 foreach (string root in Roots)
                 {
+                    // folders: "Add to Bontot as a stack" (shows its newest files, like Downloads)
+                    string label = root.Contains(@"\Directory\") ? "Add to " + Config.AppName + " as a stack" : "Pin to " + Config.AppName;
                     if (!on) { Registry.CurrentUser.DeleteSubKeyTree(root + Verb, false); continue; }
                     using (var k = Registry.CurrentUser.CreateSubKey(root + Verb))
                     using (var c = k.CreateSubKey("command"))

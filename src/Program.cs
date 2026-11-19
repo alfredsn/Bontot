@@ -26,6 +26,7 @@ namespace Bontot
             if (args.Length == 1 && args[0] == "--reload") return Post(MsgReload) ? 0 : 3;
             if (args.Length == 1 && args[0] == "--quit") return Post(MsgQuit) ? 0 : 3;   // e.g. before replacing Bontot.exe
             if (args.Length == 2 && args[0] == "--pin") return PinFile(args[1]);         // "Pin to Bontot" in File Explorer
+            if (args.Length >= 1 && args[0] == "--record") return RecEngine.Run(args);   // the screen recorder (started by the dock)
             // admin mode helpers (see Elevation); 740 = "needs elevation"
             if (args.Length >= 1 && args.Length <= 2 && args[0] == "--install-task")
                 return Elevation.IsElevated ? Elevation.InstallTask(args.Length == 2 ? args[1] : null) : 740;
@@ -69,9 +70,20 @@ namespace Bontot
         {
             int pid;
             if (!int.TryParse(pidText, out pid)) return 2;
-            try { using (var p = Process.GetProcessById(pid)) p.WaitForExit(); }
+            bool clean = false;
+            try
+            {
+                using (var p = Process.GetProcessById(pid))
+                {
+                    p.WaitForExit();
+                    clean = p.ExitCode == 0;
+                }
+            }
             catch (Exception) { }
             TaskbarCtl.Show();
+            // The dock ended without closing its system tray (crash, kill): Explorer's tray is the one apps find again
+            // and already knows their icons, but ask them to register once more in case one update never reached it.
+            if (!clean) Native.PostMessage(new IntPtr(0xFFFF) /* HWND_BROADCAST */, Native.RegisterWindowMessage("TaskbarCreated"), IntPtr.Zero, IntPtr.Zero);
             return 0;
         }
 
@@ -115,8 +127,34 @@ namespace Bontot
         /// The pin goes into pins.txt (the same file hand edits use) and the dock is only told to re-read it, so
         /// an admin-mode dock never has to accept data from a normal-rights process.</summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
+        /// <summary>"Add to Bontot as a stack" on a folder in File Explorer: written to settings.ini, the running dock re-reads it.</summary>
+        static int AddStackFolder(string dir)
+        {
+            Mutex gate = null;
+            bool locked = false;
+            try
+            {
+                try { gate = new Mutex(false, @"Local\Bontot.PinFile"); locked = gate.WaitOne(5000); }
+                catch (AbandonedMutexException) { locked = true; }
+                catch (Exception ex) { Log(ex); }
+                Config.Load();
+                if (Config.AddStack(dir)) Config.SaveSettings();
+            }
+            finally
+            {
+                if (gate != null)
+                {
+                    if (locked) { try { gate.ReleaseMutex(); } catch (Exception) { } }
+                    gate.Dispose();
+                }
+            }
+            Post(MsgReload);
+            return 0;
+        }
+
         static int PinFile(string file)
         {
+            if (System.IO.Directory.Exists(file.Trim().Trim('"'))) return AddStackFolder(file);
             string error;
             Pin pin = Pin.FromFile(file, out error);
             if (pin == null)

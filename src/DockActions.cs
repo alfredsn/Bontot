@@ -233,7 +233,8 @@ namespace Bontot
             else
             {
                 runningOrder.Clear();
-                foreach (var x in tiles) if (x.Kind == "app" && x.Pin == null && x.Key != null) runningOrder.Add(x.Key);
+                foreach (var x in tiles)
+                    if (x.Key != null && x.Pin == null && (x.Kind == "app" || (x.Kind == "builtin" && !HasFixedTile(x.Key)))) runningOrder.Add(x.Key);
                 tileSig = null;
                 Refresh(true);
             }
@@ -245,9 +246,14 @@ namespace Bontot
             {
                 case "start": Keys.Combo(Native.VK_LWIN); break;
                 case "clock": Keys.Combo(Native.VK_LWIN, Native.VK_N); break;
+                case "desktops": Keys.Combo(Native.VK_LWIN, VK_TAB); break;   // Task view
+                case "record": RecordClick(t); break;
                 case "recycle": ShellOpen("shell:RecycleBinFolder", t); break;
-                case "downloads": ToggleStack(t, !mouse); break;
+                case "downloads":
+                case "folder": ToggleStack(t, !mouse); break;
                 case "quick": ToggleQuick(t, !mouse); break;
+                case "tray": ToggleTray(t, !mouse); break;
+                case "trayicon": TrayTileClick(t, !mouse); break;
                 default: AppClick(t); break;
             }
         }
@@ -291,8 +297,12 @@ namespace Bontot
                 foreach (var x in tiles) if (x.Num == num) { t = x; break; }
                 if (t == null) return;
                 if (alt) { KeyboardMenu(t); return; }                            // Win+Alt+n: item menu (taskbar: jump list)
-                if (t.Id == "downloads") { KeyboardStack(t); return; }            // Win+n: the Downloads stack
+                if (t.Id == "downloads" || t.Id == "folder") { KeyboardStack(t); return; }   // Win+n: the Downloads (or a folder) stack
                 if (t.Id == "quick") { KeyboardQuick(t); return; }               // Win+n: the Quick settings panel
+                if (t.Id == "tray") { KeyboardTray(t); return; }                 // Win+n: the System tray panel
+                if (t.Id == "record") { if (Recording) StopRecording(false); else KeyboardMenu(t); return; }   // Win+n: options, or stop
+                if (t.Id == "trayicon") { if (alt) TrayTileMenu(t, true); else TrayTileClick(t, true); return; }   // a tray icon in the dock
+                if (t.Kind == "builtin" && t.Key == null) { Primary(t, false); return; }   // Desktops, Recycle Bin, clock…: same as a click
                 if (shift || t.Windows.Count == 0) { KeyLaunch(t); return; }     // Win+Shift+n: new window
                 if (ctrl) { WindowCtl.Activate(t.Windows[0].Hwnd); return; }     // Win+Ctrl+n: last active window
                 AppClick(t);                                                     // open / switch / minimise / cycle
@@ -339,6 +349,7 @@ namespace Bontot
                 case "settings": return "ms-settings:";
                 case "recycle": return "shell:RecycleBinFolder";
                 case "downloads": return DownloadsFolder.Path;
+                case "folder": return t.LaunchPath;
             }
             return t.LaunchPath;
         }
@@ -489,6 +500,7 @@ namespace Bontot
         void ShowMenu(Tile t)
         {
             if (t == null || t.IsSep) return;
+            if (t.Kind == "builtin" && t.Id == "trayicon") { TrayTileMenu(t, kbMode); return; }   // the app's own menu
             IntPtr before = kbMode ? prevFg : Native.GetForegroundWindow();
             var m = new ContextMenu();
             menuActed = false;
@@ -497,11 +509,16 @@ namespace Bontot
                 case "start": StartMenu(m); break;
                 case "recycle": RecycleMenu(m); break;
                 case "downloads": DownloadsMenu(m, t); break;
+                case "folder": FolderMenu(m, t); break;
+                case "desktops": DesktopsMenu(m); break;
+                case "record": RecordMenu(m, t); break;
                 case "quick": QuickMenu(m, t); break;
+                case "tray": TrayMenu(m, t); break;
                 case "clock": ClockMenu(m); break;
                 default: AppMenu(m, t, before); break;
             }
             menuTile = tiles.IndexOf(t);
+            ClosePreview();
             menuOpen = true;
             m.PlacementTarget = t.Root;
             m.MaxHeight = Math.Max(200, (mon.Bottom - mon.Top) / dpi - 12);   // long jump lists scroll instead of running off screen
@@ -687,7 +704,7 @@ namespace Bontot
             {
                 Config.ShowNativeTaskbar = !Config.ShowNativeTaskbar;
                 Config.SaveSettings();
-                ApplyTaskbar(IntPtr.Zero);
+                ApplyTaskbarNow();   // also hands the system tray back to the taskbar (or takes it)
             });
             tb.IsChecked = Config.ShowNativeTaskbar;
             bool auto = Config.Autostart;
@@ -720,6 +737,36 @@ namespace Bontot
                 Restyle();
                 if (settings != null) settings.SyncFromConfig();
             });
+        }
+
+        void FolderMenu(ContextMenu m, Tile t)
+        {
+            string dir = t.LaunchPath;
+            Item(m, "Show newest files", Config.WinNumberKeys && t.Num > 0 ? "Win+" + (t.Num % 10) : "Click", delegate { ToggleStack(t, kbMode); });
+            Item(m, "Open " + Shorten(t.Name, 40), null, delegate { ShellOpen(dir, null); });
+            m.Items.Add(new Separator());
+            Item(m, "Remove from dock", null, delegate { RemoveStack(dir); });
+        }
+
+        internal void RemoveStack(string dir)
+        {
+            Config.Stacks.RemoveAll(s => string.Equals(s, dir, StringComparison.OrdinalIgnoreCase));
+            Config.SaveSettings();
+            Restyle();
+            if (settings != null) settings.SyncFromConfig();
+        }
+
+        /// <summary>Adds a folder to the dock as a stack (dropped on the dock, or from File Explorer) and points at it.</summary>
+        internal void AddStack(string dir)
+        {
+            string d = Config.NormalizeDir(dir);
+            bool added = Config.AddStack(dir);
+            if (added) { Config.SaveSettings(); Restyle(); if (settings != null) settings.SyncFromConfig(); }
+            int at = -1;
+            for (int i = 0; i < tiles.Count; i++)
+                if (tiles[i].Id == "folder" && string.Equals(tiles[i].LaunchPath, d, StringComparison.OrdinalIgnoreCase)) { at = i; break; }
+            if (!fullscreen) Reveal();
+            ShowHint(d == null ? dir : System.IO.Path.GetFileName(d), added ? "Added as a stack · click it to see the newest files" : "Already in the dock", 3200, at);
         }
 
         void ClockMenu(ContextMenu m)

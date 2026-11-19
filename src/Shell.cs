@@ -274,14 +274,37 @@ namespace Bontot
     /// <summary>Hides/restores the native Windows taskbar (never touches system files).</summary>
     internal static class TaskbarCtl
     {
+        static readonly uint selfPid = (uint)Process.GetCurrentProcess().Id;
+
         public static void Hide() { Each(true); }
         public static void Show() { Each(false); }
 
         static void Each(bool hide)
         {
-            Apply(Native.FindWindow("Shell_TrayWnd", null), hide);
+            // The dock's own system tray is a "Shell_TrayWnd" too (see TrayHost), and the one in front: only ever
+            // touch Explorer's windows, never show the dock's invisible tray window.
             IntPtr s = IntPtr.Zero;
-            while ((s = Native.FindWindowEx(IntPtr.Zero, s, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero) Apply(s, hide);
+            while ((s = Native.FindWindowEx(IntPtr.Zero, s, "Shell_TrayWnd", null)) != IntPtr.Zero) if (IsExplorer(s)) Apply(s, hide);
+            s = IntPtr.Zero;
+            while ((s = Native.FindWindowEx(IntPtr.Zero, s, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero) if (IsExplorer(s)) Apply(s, hide);
+        }
+
+        /// <summary>Uncached on purpose: this also runs on crash paths and in the watchdog, on any thread.</summary>
+        static bool IsExplorer(IntPtr h)
+        {
+            uint pid;
+            Native.GetWindowThreadProcessId(h, out pid);
+            if (pid == 0 || pid == selfPid) return false;
+            IntPtr p = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (p == IntPtr.Zero) return false;
+            try
+            {
+                var sb = new StringBuilder(1024);
+                int size = sb.Capacity;
+                return Native.QueryFullProcessImageName(p, 0, sb, ref size)
+                    && string.Equals(Path.GetFileName(sb.ToString()), "explorer.exe", StringComparison.OrdinalIgnoreCase);
+            }
+            finally { Native.CloseHandle(p); }
         }
 
         static void Apply(IntPtr h, bool hide)
@@ -361,6 +384,7 @@ namespace Bontot
             for (int i = vks.Length - 1; i >= 0; i--) Native.keybd_event(vks[i], 0, Flags(vks[i]) | Native.KEYEVENTF_KEYUP, UIntPtr.Zero);
         }
 
-        static uint Flags(byte vk) { return vk == Native.VK_LWIN ? Native.KEYEVENTF_EXTENDEDKEY : 0u; }
+        /// <summary>Win, the arrows, Insert/Delete and Home/End/Page keys are "extended" keys (else Windows may read the number pad).</summary>
+        static uint Flags(byte vk) { return vk == Native.VK_LWIN || (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E ? Native.KEYEVENTF_EXTENDEDKEY : 0u; }
     }
 }
