@@ -118,6 +118,7 @@ namespace Bontot
         public static string RecMicId = "";      // which microphone; empty = the Windows default
         public static bool RecTracks;            // also system sound and microphone on separate tracks
         public static bool RecCamIso;            // also save the camera as a file of its own
+        public static bool RecClicks;            // a ripple in the video where the mouse is clicked
         public static int RecQuality = 1;        // 0 standard, 1 high, 2 best
         public static int RecMaxHeight;          // 0 = as on screen; 2160, 1440, 1080 or 720
         public static bool RecHevc;              // HEVC instead of H.264 (smaller files, fewer players)
@@ -242,7 +243,7 @@ namespace Bontot
             RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false; ExplorerMenu = true; Previews = true; FollowScreens = true;
             ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = ShowQuick = ShowTray = ShowDesktops = ShowRecord = true;
             RecSound = RecPointer = true; RecMic = false; RecFps = 60;
-            RecCam = false; RecCamHeight = 1080; RecTracks = false; RecCamIso = false; RecQuality = 1; RecMaxHeight = 0; RecHevc = false;
+            RecCam = false; RecCamHeight = 1080; RecTracks = false; RecCamIso = false; RecClicks = false; RecQuality = 1; RecMaxHeight = 0; RecHevc = false;
             RecCountdown = 3; RecHideDock = true; RecSyncMs = 0; RecAfter = 0;
             IslandShow = IslandMode.Smart; IslandWhere = IslandPlace.Auto;
             IslandHover = IslandPeek = IslandHidePaused = true;
@@ -286,6 +287,7 @@ namespace Bontot
                         case "recmicdevice": RecMicId = v; break;
                         case "rectracks": RecTracks = IsTrue(v); break;
                         case "reccamerafile": RecCamIso = IsTrue(v); break;
+                        case "recclicks": RecClicks = IsTrue(v); break;
                         case "recquality": RecQuality = (int)Clamp(Num(v), 0, 2); break;
                         case "recmaxheight": { int n = (int)Num(v); RecMaxHeight = n >= 2160 ? 2160 : n >= 1440 ? 1440 : n >= 1080 ? 1080 : n >= 720 ? 720 : 0; break; }
                         case "rechevc": RecHevc = IsTrue(v); break;
@@ -402,6 +404,8 @@ namespace Bontot
             sb.AppendLine("recAfter=" + RecAfter);
             sb.AppendLine("recFolder=" + RecFolder);
             sb.AppendLine("recPrefix=" + RecPrefix);
+            sb.AppendLine("# recClicks: a ripple in the accent colour where the mouse is clicked");
+            sb.AppendLine("recClicks=" + Bool(RecClicks));
             sb.AppendLine("# trayHidden: tray icons kept out of the System tray panel; trayPins: tray icons shown right in the dock (set from the tray item's menu)");
             sb.AppendLine("trayHidden=" + string.Join("|", TrayHidden));
             sb.AppendLine("trayPins=" + string.Join("|", TrayPins));

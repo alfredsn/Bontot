@@ -1076,6 +1076,7 @@ namespace Bontot
                 .Text = "60 for motion and games, 30 for smaller files.";
             ToggleRow(card, "rechevc", "Smaller files (HEVC)", "About half the size at the same quality. Some older players and websites can't play it.", () => Config.RecHevc, v => { Config.RecHevc = v; changed(); });
             ToggleRow(card, "recpointer", "Show the pointer", null, () => Config.RecPointer, v => { Config.RecPointer = v; changed(); });
+            ToggleRow(card, "recclicks", "Highlight clicks", "A ripple in your accent colour wherever you click, so viewers can follow along", () => Config.RecClicks, v => { Config.RecClicks = v; changed(); });
 
             Section(card, "Camera");
             ToggleRow(card, "reccam", "Camera in the recording", "Choose the camera, where it goes and its shape in the recording bar", () => Config.RecCam, v => { Config.RecCam = v; changed(); });

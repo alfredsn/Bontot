@@ -309,6 +309,8 @@ namespace Bontot
             j["micid"] = Config.RecMicId ?? "";
             j["tracks"] = Config.RecTracks ? "1" : "0";
             j["cursor"] = Config.RecPointer ? "1" : "0";
+            j["clicks"] = Config.RecClicks ? "1" : "0";
+            j["clickcolor"] = (AccentArgb & 0xFFFFFF).ToString("X6");
             string cam = RecCameraLink();
             j["camera"] = Config.RecCam && cam != null ? cam : "";
             j["camheight"] = Config.RecCamHeight.ToString(CultureInfo.InvariantCulture);
@@ -1012,6 +1014,7 @@ namespace Bontot
         {
             var m = RecMenu(anchor);
             RecItem(m, m, "Show the pointer", null, Config.RecPointer, delegate { Config.RecPointer = !Config.RecPointer; Config.SaveSettings(); RecConfigure(); });
+            RecItem(m, m, "Highlight clicks", null, Config.RecClicks, delegate { Config.RecClicks = !Config.RecClicks; Config.SaveSettings(); RecConfigure(); });
             var rate = new MenuItem { Header = "Frame rate" };
             foreach (int fps in new[] { 30, 60 })
             {

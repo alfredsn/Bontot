@@ -525,6 +525,8 @@ namespace Bontot
                 case "camheight": if (int.TryParse(v, out n)) job.CameraHeight = n >= 1000 ? 1080 : n >= 700 ? 720 : 480; break;
                 case "syncms": if (int.TryParse(v, out n)) job.SyncMs = Math.Max(-300, Math.Min(500, n)); break;
                 case "camiso": job.CameraIso = v == "1"; break;
+                case "clicks": job.Clicks = v == "1"; break;
+                case "clickcolor": { uint c; if (uint.TryParse(v, System.Globalization.NumberStyles.HexNumber, null, out c)) job.ClickColor = 0xFF000000 | (c & 0xFFFFFF); break; }
                 case "layout": job.LayoutText = v; break;
             }
         }

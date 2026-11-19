@@ -31,6 +31,8 @@ namespace Bontot
         public int CameraHeight = 1080;          // the camera mode asked for
         public int SyncMs;                       // added to the camera's own delay when lining up the microphone
         public bool CameraIso;                   // also save the camera on its own, as a second file
+        public bool Clicks;                      // a ripple where the mouse is clicked
+        public uint ClickColor = 0xFF5CC8FF;
         public bool NoCompose;                   // tests: the plain screen path, no layers
         public string LayoutText;                // the layout to start with (the dock updates it live)
 
@@ -397,6 +399,7 @@ namespace Bontot
                 }
             }
             target = StartLayout();
+            if (job.Clicks && comp != null) clicks = new RecClicks();
             Writer = RecWriter.Open(job, job.Out, manager, outW, outH, gpu, withAudio, log);
             CreateAllocator(gpu);
             if (gpu) ConfigureProcessor(); else CreateBlack();
@@ -922,7 +925,40 @@ namespace Bontot
                 cl.Opacity = cur.Camera.Opacity * Math.Max(0, Math.Min(1, motion.CameraAlive));
                 cl.Mirror = cur.Camera.Mirror != 0;
             }
+            if (clicks != null) ClickRipples(scr);
             comp.Render(cur.Background, scr, cl, true);
+        }
+
+        RecClicks clicks;
+        readonly RecClicks.Click[] clickBuf = new RecClicks.Click[4];
+        readonly double[] clickOut = new double[16];
+
+        /// <summary>Recent clicks, placed where they happened inside the screen layer (zoomed, moved or not).</summary>
+        void ClickRipples(RecCompose.Layer scr)
+        {
+            long now = RecNative.Now();
+            int n = clicks.Recent(now, clickBuf), m = 0;
+            if (n > 0 && scr.Opacity > 0.05 && !scr.Place.Empty)
+            {
+                POINT o = RecClicks.Origin(job.Window, job.Monitor);
+                var p = scr.Place;
+                double du = p.U1 - p.U0, dv = p.V1 - p.V0;
+                // ripples scale with the screen layer, never below half size
+                double size = outH * 0.032 * Math.Max(0.5, Math.Min(1.2, p.H / outH / Math.Max(0.05, dv)));
+                for (int i = 0; i < n && du > 0 && dv > 0; i++)
+                {
+                    double u = (clickBuf[i].X - o.X) / (double)stageW, v = (clickBuf[i].Y - o.Y) / (double)stageH;
+                    if (u < p.U0 || u > p.U1 || v < p.V0 || v > p.V1) continue;
+                    double age = (now - clickBuf[i].At) / (double)RecClicks.Life;
+                    double grow = 1 - Math.Pow(1 - age, 3);
+                    clickOut[m * 4] = p.X + (u - p.U0) / du * p.W;
+                    clickOut[m * 4 + 1] = p.Y + (v - p.V0) / dv * p.H;
+                    clickOut[m * 4 + 2] = size * (0.35 + 0.65 * grow);
+                    clickOut[m * 4 + 3] = 0.9 * Math.Pow(1 - age, 1.6);
+                    m++;
+                }
+            }
+            comp.SetClicks(clickOut, m, job.ClickColor);
         }
 
 
@@ -957,6 +993,7 @@ namespace Bontot
             Com.Release(ref allocator);
             if (Writer != null) { Writer.Dispose(); Writer = null; }
             if (comp != null) { comp.Dispose(); comp = null; }
+            if (clicks != null) { clicks.Dispose(); clicks = null; }
             Com.Release(ref inView); Com.Release(ref stage); Com.Release(ref black);
             Com.Release(ref processor); Com.Release(ref enumerator);
             Com.Release(ref videoContext); Com.Release(ref videoDevice);

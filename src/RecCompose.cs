@@ -24,6 +24,8 @@ cbuffer P : register(b0)
     float4 Edge[2];
     float4 Misc[2];
     float4 Order;
+    float4 Pad;
+    float4 Click[4];
 };
 Texture2D T0 : register(t0);
 Texture2D T1 : register(t1);
@@ -107,6 +109,19 @@ float4 ps(V i) : SV_Target
         col = layer(1, T1, px, col);
         col = layer(0, T0, px, col);
     }
+    // clicks: a ring in the accent colour that grows and fades, over a soft light fill
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float4 c = Click[k];
+        if (c.w > 0.002)
+        {
+            float d = length(px - c.xy);
+            float wid = max(1.5, c.z * 0.13);
+            float ring = saturate(1 - abs(d - c.z) / wid);
+            float fill = (1 - smoothstep(c.z * 0.55, c.z, d)) * 0.22;
+            col = lerp(col, Order.yzw, saturate(ring * 0.95 + fill) * c.w);
+        }
+    }
     return float4(col, 1);
 }
 ";
@@ -130,7 +145,10 @@ float4 ps(V i) : SV_Target
         IntPtr camTex, camSrv;
         int camW, camH;
         readonly int w, h;
-        readonly float[] consts = new float[4 * 14];
+        readonly float[] consts = new float[4 * 18];
+        readonly double[] clicks = new double[16];
+        int clickCount;
+        uint clickColor = 0xFF5CC8FF;
 
         public IntPtr Canvas { get { return canvas; } }
         public bool HasCamera { get { return camSrv != IntPtr.Zero; } }
@@ -260,6 +278,14 @@ float4 ps(V i) : SV_Target
             Put((10 + k) * 4, l.Mirror ? 1 : 0, taps, fu, fv);
         }
 
+        /// <summary>Click ripples for the next frame: up to four of (x, y, radius in canvas pixels, strength 0..1).</summary>
+        public void SetClicks(double[] xyra, int n, uint color)
+        {
+            clickCount = Math.Min(4, n);
+            Array.Copy(xyra, clicks, clickCount * 4);
+            clickColor = color;
+        }
+
         /// <summary>Draws one frame into <see cref="Canvas"/>.</summary>
         public void Render(uint background, Layer screen, Layer camera, bool cameraOnTop)
         {
@@ -269,8 +295,13 @@ float4 ps(V i) : SV_Target
             Put(4, r, g, b, 1);
             PutLayer(0, screen, screenSrv != IntPtr.Zero);
             PutLayer(1, camera, camSrv != IntPtr.Zero);
-            Put(12 * 4, cameraOnTop ? 1 : 0, 0, 0, 0);
+            double cr, cg, cbl, ca;
+            Rgba(clickColor, out cr, out cg, out cbl, out ca);
+            Put(12 * 4, cameraOnTop ? 1 : 0, cr, cg, cbl);
             Put(13 * 4, 0, 0, 0, 0);
+            for (int i = 0; i < 4; i++)
+                if (i < clickCount) Put((14 + i) * 4, clicks[i * 4], clicks[i * 4 + 1], clicks[i * 4 + 2], clicks[i * 4 + 3]);
+                else Put((14 + i) * 4, 0, 0, 0, 0);
             fixed (float* c = consts) Vt<Com.VnUpdate>.At(context, 48)(context, cb, 0, null, (IntPtr)c, 0, 0);
 
             IntPtr rtv = canvasRtv;
