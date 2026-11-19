@@ -397,6 +397,12 @@ namespace Bontot
                 if (recBubble != null) recBubble.Picture(rec.Preview, st.CamState);
                 RecBarSync();
             }
+            // the chosen window closed before recording: back to the screen, and say so
+            if (!Recording && recMode == 1 && (recWin == IntPtr.Zero || !Native.IsWindow(recWin)))
+            {
+                RecSetTarget(0, IntPtr.Zero);
+                if (recBar != null) recBar.Notice("That window closed · recording the screen instead", null);
+            }
             // a recorded window may move: the camera follows it
             RECT a = RecArea();
             if (a.Left != recAreaSeen.Left || a.Top != recAreaSeen.Top || a.Right != recAreaSeen.Right || a.Bottom != recAreaSeen.Bottom)
@@ -425,6 +431,8 @@ namespace Bontot
                 else { RecClose(); ShowHint("Screen recording", "That window has closed", 3000, RecIndex()); }
                 return;
             }
+            // a minimized window has no picture to record
+            if (recMode == 1 && Native.IsIconic(recWin)) Native.ShowWindowAsync(recWin, Native.SW_RESTORE);
             Dictionary<string, string> job;
             try { job = RecJob(true); }
             catch (Exception ex) { ShowHint("Couldn't start recording", ex.Message, 5000, RecIndex()); return; }

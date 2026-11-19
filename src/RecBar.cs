@@ -315,6 +315,9 @@ namespace Bontot
             MouseLeftButtonUp += delegate
             {
                 if (!dragging) return;
+                // where it was let go (the last move may not have arrived before the release)
+                POINT up;
+                if (Native.GetCursorPos(out up)) { Offset = grabOffset + new Vector(up.X - grab.X, up.Y - grab.Y); Place(); }
                 dragging = false;
                 cap.ReleaseMouseCapture();
                 if (Moved != null) Moved(Offset);

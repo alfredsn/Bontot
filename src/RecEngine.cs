@@ -310,7 +310,13 @@ namespace Bontot
                         }
                     }
                     if (video.Failure != null) { why = video.Failure; break; }
-                    if (video.SourceGone) { Log("the recorded window closed"); break; }
+                    // Closed doesn't always come (a window whose app was ended doesn't send it): look for the window too
+                    if (video.SourceGone || (job.Window != IntPtr.Zero && !RecNative.IsWindow(job.Window)))
+                    {
+                        Log("the recorded window or display went away");
+                        why = job.Window != IntPtr.Zero ? "The window closed, so the recording was stopped and saved" : "The display was disconnected, so the recording was stopped and saved";
+                        break;
+                    }
                     if (!vThread.IsAlive) { why = "The recording stopped unexpectedly"; break; }
                     if (RecNative.Now() >= until) { Log("time is up"); break; }
                     if ((DateTime.UtcNow - diskAt).TotalSeconds >= 5)
