@@ -229,7 +229,7 @@ namespace Bontot
             {
                 int p = i;
                 var c = Chip(RecPresets.Names[i], l.Preset == i, delegate { if (Preset != null) Preset(p); });
-                c.ToolTip = RecPresets.Hints[i] + " · Ctrl+Alt+" + (i + 1);
+                c.ToolTip = RecPresets.Hints[i] + " · " + RecShortcut.With((i + 1).ToString());
                 presets.Children.Add(c);
             }
 

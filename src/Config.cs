@@ -130,6 +130,7 @@ namespace Bontot
         public static int RecAfter;              // after saving: 0 notice, 1 show in folder, 2 play
         public static string RecFolder = "";     // empty = Videos\Screen Recordings
         public static string RecPrefix = "Screen Recording";
+        public static uint RecKeyMods = RecShortcut.DefaultMods, RecKeyVk = RecShortcut.DefaultKey;   // records and stops
         public static bool ShowTray = true;     // System tray tile: icons of background apps (the taskbar's notification area)
         public static bool Previews = true;
         public static bool FollowScreens = true; // with several screens: the dock moves to the screen whose edge the pointer rests on     // live window pictures when the pointer rests on a running app
@@ -243,7 +244,8 @@ namespace Bontot
             RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false; ExplorerMenu = true; Previews = true; FollowScreens = true;
             ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = ShowQuick = ShowTray = ShowDesktops = ShowRecord = true;
             RecSound = RecPointer = true; RecMic = false; RecFps = 60;
-            RecCam = false; RecCamHeight = 1080; RecTracks = false; RecCamIso = false; RecClicks = false; RecQuality = 1; RecMaxHeight = 0; RecHevc = false;
+            RecCam = false; RecCamHeight = 1080; RecTracks = false; RecCamIso = false; RecClicks = false;
+            RecKeyMods = RecShortcut.DefaultMods; RecKeyVk = RecShortcut.DefaultKey; RecQuality = 1; RecMaxHeight = 0; RecHevc = false;
             RecCountdown = 3; RecHideDock = true; RecSyncMs = 0; RecAfter = 0;
             IslandShow = IslandMode.Smart; IslandWhere = IslandPlace.Auto;
             IslandHover = IslandPeek = IslandHidePaused = true;
@@ -300,6 +302,7 @@ namespace Bontot
                         case "reccustom3": RecCustom[2] = v; break;
                         case "recafter": RecAfter = (int)Clamp(Num(v), 0, 2); break;
                         case "recfolder": RecFolder = v; break;
+                        case "recshortcut": { uint km, kv; if (RecShortcut.Parse(v, out km, out kv)) { RecKeyMods = km; RecKeyVk = kv; } break; }
                         case "recprefix": if (v.Length > 0 && v.IndexOfAny(Path.GetInvalidFileNameChars()) < 0) RecPrefix = v; break;
                         case "revealdelay": RevealDelay = (int)Clamp(Num(v), 0, 2000); break;
                         case "jumpitems": JumpItems = (int)Clamp(Num(v), 0, 15); break;
@@ -404,6 +407,8 @@ namespace Bontot
             sb.AppendLine("recAfter=" + RecAfter);
             sb.AppendLine("recFolder=" + RecFolder);
             sb.AppendLine("recPrefix=" + RecPrefix);
+            sb.AppendLine("# recShortcut: records and stops; the same modifiers with P pause, C camera, 1-5 layouts");
+            sb.AppendLine("recShortcut=" + RecShortcut.Text(RecKeyMods, RecKeyVk));
             sb.AppendLine("# recClicks: a ripple in the accent colour where the mouse is clicked");
             sb.AppendLine("recClicks=" + Bool(RecClicks));
             sb.AppendLine("# trayHidden: tray icons kept out of the System tray panel; trayPins: tray icons shown right in the dock (set from the tray item's menu)");

@@ -382,7 +382,7 @@ namespace Bontot
             BuildLook(Card(right, "Look", "Size, colours and glass"));
             BuildPins(Card(right, "Pinned apps", "Dock order from top/left to bottom/right"));
             BuildIsland(Card(right, "Media island", "What's playing in any app, at the top of the screen"));
-            BuildRecording(Card(left, "Screen recording", "Click the dock item for the recording bar · Ctrl+Alt+R"));
+            BuildRecording(Card(left, "Screen recording", "Click the dock item for the recording bar · " + RecShortcut.Record));
             var sv = new ScrollViewer { Content = cols, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(0, 0, 4, 0) };
             sv.PanningMode = PanningMode.VerticalOnly;
             page = sv;
@@ -804,7 +804,7 @@ namespace Bontot
             ToggleRow(card, "quick", "Quick settings", "Wi‑Fi, Bluetooth, microphone, sound and brightness in one click", () => Config.ShowQuick, v => { Config.ShowQuick = v; Restyle(); });
             ToggleRow(card, "tray", "System tray", "Apps running in the background (VPN, chat, sync): click for the app, right-click for its menu · Win+B. The Windows taskbar keeps its own while it is shown.",
                 () => Config.ShowTray, v => { Config.ShowTray = v; Restyle(); });
-            ToggleRow(card, "record", "Screen recording", "The screen, a window or a part of it, with your camera and sound · click it for the recording bar, or Ctrl+Alt+R",
+            ToggleRow(card, "record", "Screen recording", "The screen, a window or a part of it, with your camera and sound · click it for the recording bar, or " + RecShortcut.Record,
                 () => Config.ShowRecord, v => { Config.ShowRecord = v; Restyle(); });
             ToggleRow(card, "desktops", "Virtual desktops", "Shows the desktop you're on while you have two or more · click for Task view, right-click to switch",
                 () => Config.ShowDesktops, v => { Config.ShowDesktops = v; Restyle(); });
@@ -1062,6 +1062,71 @@ namespace Bontot
 
         // ---------- screen recording ----------
 
+        /// <summary>The record key: click, then press the new keys (Esc keeps the old one, Backspace the default).</summary>
+        void ShortcutRow(Panel card)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 5, 0, 5) };
+            var keys = new TextBlock { FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+            var box = new Button { Content = keys, Padding = new Thickness(12, 5, 12, 5), MinWidth = 120, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 0, 0) };
+            System.Windows.Automation.AutomationProperties.SetName(box, "Recording shortcut");
+            DockPanel.SetDock(box, System.Windows.Controls.Dock.Right);
+            row.Children.Add(box);
+            var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            text.Children.Add(new TextBlock { Text = "Shortcut" });
+            var hint = new TextBlock { Foreground = Dim(), FontSize = 11, TextWrapping = TextWrapping.Wrap };
+            text.Children.Add(hint);
+            row.Children.Add(text);
+            card.Children.Add(row);
+
+            bool listening = false;
+            string problem = null;
+            Action show = delegate
+            {
+                keys.Text = listening ? "Press keys…" : RecShortcut.Record.Replace("+", " + ");
+                keys.Foreground = listening ? (Brush)Resources["Accent"] : (Brush)Resources["Ink"];
+                hint.Text = problem ?? (listening
+                    ? "Esc keeps the current one · Backspace goes back to Ctrl+Alt+R"
+                    : "Opens the bar, records and stops. " + RecShortcut.With("P") + " pauses, " + RecShortcut.With("C") + " turns the camera on or off, " + RecShortcut.With("1…5") + " change the layout.");
+                hint.Foreground = problem != null ? Glyphs.Solid(Color.FromRgb(0xFF, 0x7A, 0x6E)) : Dim();
+            };
+            Action<bool> listen = delegate(bool on)
+            {
+                if (listening == on) return;
+                listening = on;
+                dock.RecPauseKey(on);
+                show();
+            };
+            readers["recshortcut"] = delegate { problem = null; show(); };
+            ctl["recshortcut"] = box;
+            box.Click += delegate { problem = null; listen(!listening); };
+            box.LostKeyboardFocus += delegate { listen(false); };
+            box.PreviewKeyDown += delegate(object o, KeyEventArgs e)
+            {
+                if (!listening) return;
+                e.Handled = true;
+                Key k = e.Key == Key.System ? e.SystemKey : e.Key;
+                if (k == Key.LeftCtrl || k == Key.RightCtrl || k == Key.LeftAlt || k == Key.RightAlt || k == Key.LeftShift || k == Key.RightShift || k == Key.LWin || k == Key.RWin)
+                    return;   // wait for the key that goes with them
+                ModifierKeys mk = Keyboard.Modifiers;
+                bool win = Keyboard.IsKeyDown(Key.LWin) || Keyboard.IsKeyDown(Key.RWin);
+                if (k == Key.Escape && mk == ModifierKeys.None) { problem = null; listen(false); return; }
+                uint mods = 0, vk;
+                if ((mk & ModifierKeys.Control) != 0) mods |= RecShortcut.Ctrl;
+                if ((mk & ModifierKeys.Alt) != 0) mods |= RecShortcut.Alt;
+                if ((mk & ModifierKeys.Shift) != 0) mods |= RecShortcut.Shift;
+                if (win) mods |= RecShortcut.Win;
+                if (k == Key.Back && mods == 0) { mods = RecShortcut.DefaultMods; vk = RecShortcut.DefaultKey; }
+                else vk = (uint)KeyInterop.VirtualKeyFromKey(k);
+                if (vk == 0) return;
+                listening = false;   // the key goes back in RecSetShortcut (or below), not twice
+                problem = dock.RecSetShortcut(mods, vk);
+                dock.RecPauseKey(false);
+                show();
+                if (problem != null) { listening = true; dock.RecPauseKey(true); show(); }
+            };
+            show();
+        }
+
         void BuildRecording(StackPanel card)
         {
             recordCard = (FrameworkElement)card.Parent;
@@ -1092,6 +1157,7 @@ namespace Bontot
             ToggleRow(card, "rectracks", "Separate sound tracks", "Also puts the computer's sound and the microphone on tracks of their own, for editing", () => Config.RecTracks, v => { Config.RecTracks = v; changed(); });
 
             Section(card, "While recording");
+            ShortcutRow(card);
             SegmentRow(card, "reccount", "Countdown", new[] { 0, 3, 5, 10 }, new[] { "None", "3 s", "5 s", "10 s" }, () => Config.RecCountdown, v => { Config.RecCountdown = v; SaveSoon(); })
                 .Text = "Click the countdown to cancel.";
             ToggleRow(card, "rechidedock", "Keep the dock out of the video", "You still see it; the recording doesn't", () => Config.RecHideDock, v => { Config.RecHideDock = v; SaveSoon(); });

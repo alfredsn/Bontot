@@ -22,6 +22,9 @@ namespace Bontot
         Func<Brush, ImageSource> iconFor;
         public Action Click;
 
+        /// <summary>Shows the small chevron that says a click opens a menu.</summary>
+        public bool Menu { set { chevron.Visibility = value ? Visibility.Visible : Visibility.Collapsed; } }
+
         static readonly Brush Plate = Glyphs.Solid(Color.FromArgb(0x2A, 0xFF, 0xFF, 0xFF));
         static readonly Brush HoverPlate = Glyphs.Solid(Color.FromArgb(0x16, 0xFF, 0xFF, 0xFF));
         static readonly Brush PressPlate = Glyphs.Solid(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF));
@@ -40,11 +43,9 @@ namespace Bontot
             var stack = new StackPanel();
             var top = new Grid();
             top.Children.Add(icon);
-            if (menu)
-            {
-                chevron = new Image { Width = 10, Height = 10, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, -2, 0) };
-                top.Children.Add(chevron);
-            }
+            chevron = new Image { Width = 10, Height = 10, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, -2, 0) };
+            chevron.Visibility = menu ? Visibility.Visible : Visibility.Collapsed;
+            top.Children.Add(chevron);
             stack.Children.Add(top);
             label.Text = text;
             label.Margin = new Thickness(0, 3, 0, 0);
@@ -124,7 +125,7 @@ namespace Bontot
             Title = "Screen recording";
             SizeToContent = SizeToContent.WidthAndHeight;
             Screen = new RecBarButton("Screen", RecIcons.Screen, false, false, 62);
-            Window = new RecBarButton("Window", RecIcons.Window, false, false, 62);
+            Window = new RecBarButton("Window", RecIcons.Window, true, false, 66);
             Area = new RecBarButton("Area", RecIcons.Area, false, false, 62);
             Camera = new RecBarButton("Camera", delegate(Brush b) { return RecIcons.Camera(b, false); }, true, false, 76);
             Mic = new RecBarButton("Microphone", delegate(Brush b) { return RecIcons.Mic(b, false); }, true, true, 80);
@@ -135,7 +136,7 @@ namespace Bontot
             Window.ToolTip = "Record one window";
             Area.ToolTip = "Record a part of the screen";
             Sound.ToolTip = "Record the computer's sound";
-            Layout.ToolTip = "Where the screen and camera go · Ctrl+Alt+1…5";
+            Layout.ToolTip = "Where the screen and camera go · " + RecShortcut.With("1…5");
 
             var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             close = new Border
@@ -161,7 +162,7 @@ namespace Bontot
             record = new Border
             {
                 Child = rs, Height = 38, Padding = new Thickness(16, 0, 18, 0), Margin = new Thickness(10, 0, 2, 0), CornerRadius = new CornerRadius(19),
-                Background = Glyphs.Solid(Red), Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center, ToolTip = "Start recording · Enter or Ctrl+Alt+R"
+                Background = Glyphs.Solid(Red), Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center, ToolTip = "Start recording · Enter or " + RecShortcut.Record
             };
             record.MouseEnter += delegate { if (ready) record.Background = Glyphs.Solid(Color.FromRgb(0xFF, 0x5E, 0x55)); };
             record.MouseLeave += delegate { record.Background = Glyphs.Solid(ready ? Red : Color.FromRgb(0x6B, 0x3A, 0x3A)); };
@@ -260,7 +261,12 @@ namespace Bontot
         readonly Border micMeter;
         public Action PauseClicked, StopClicked, LayoutClicked;
         public Func<Rect> Anchor;            // physical pixels: x = centre, y = top edge
-        bool paused;
+        public Func<RECT> Bounds;            // where it may go (the work area)
+        public Vector Offset;                // moved by hand, physical pixels from the anchor
+        public Action<Vector> Moved;
+        bool paused, dragging;
+        POINT grab;
+        Vector grabOffset;
 
         public RecPill() : base(true)
         {
@@ -273,10 +279,10 @@ namespace Bontot
             micMeter = new Border { Width = 3, Height = 0, VerticalAlignment = VerticalAlignment.Bottom, CornerRadius = new CornerRadius(1.5), Background = Glyphs.Solid(Color.FromRgb(0x4C, 0xD9, 0x64)) };
             var meterBox = new Border { Width = 3, Height = 14, Margin = new Thickness(2, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(1.5), Background = Glyphs.Solid(Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF)), Child = micMeter, ToolTip = "Microphone level" };
             row.Children.Add(meterBox);
-            pause = Round(pauseIcon, "Pause · Ctrl+Alt+P");
-            layout = Round(new Image { Source = RecIcons.Layout(Glyphs.Solid(Ink)), Width = 16, Height = 16 }, "Layout · Ctrl+Alt+1…5");
+            pause = Round(pauseIcon, "Pause · " + RecShortcut.With("P"));
+            layout = Round(new Image { Source = RecIcons.Layout(Glyphs.Solid(Ink)), Width = 16, Height = 16 }, "Layout · " + RecShortcut.With("1…5"));
             var stopSq = new Border { Width = 11, Height = 11, CornerRadius = new CornerRadius(2.5), Background = Brushes.White };
-            stop = Round(stopSq, "Stop and save · Ctrl+Alt+R");
+            stop = Round(stopSq, "Stop and save · " + RecShortcut.Record);
             stop.Background = Glyphs.Solid(Red);
             stop.MouseEnter += delegate { stop.Background = Glyphs.Solid(Color.FromRgb(0xFF, 0x5E, 0x55)); };
             stop.MouseLeave += delegate { stop.Background = Glyphs.Solid(Red); };
@@ -286,6 +292,34 @@ namespace Bontot
             row.Children.Add(pause); row.Children.Add(layout); row.Children.Add(stop);
             var cap = Capsule(row, 19);
             cap.Padding = new Thickness(10, 5, 5, 5);
+            cap.ToolTip = "Drag to move · double-click to put it back";
+            ToolTipService.SetInitialShowDelay(cap, 1200);
+            // drag anywhere but the buttons; the buttons keep their clicks
+            cap.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (pause.IsMouseOver || layout.IsMouseOver || stop.IsMouseOver) return;
+                e.Handled = true;
+                if (e.ClickCount == 2) { Offset = new Vector(); Place(); if (Moved != null) Moved(Offset); return; }
+                if (!Native.GetCursorPos(out grab)) return;
+                grabOffset = Offset;
+                dragging = cap.CaptureMouse();
+            };
+            cap.MouseMove += delegate
+            {
+                if (!dragging) return;
+                POINT p;
+                if (!Native.GetCursorPos(out p)) return;
+                Offset = grabOffset + new Vector(p.X - grab.X, p.Y - grab.Y);
+                Place();
+            };
+            MouseLeftButtonUp += delegate
+            {
+                if (!dragging) return;
+                dragging = false;
+                cap.ReleaseMouseCapture();
+                if (Moved != null) Moved(Offset);
+            };
+            cap.LostMouseCapture += delegate { dragging = false; };
             Content = new Border { Child = cap, Padding = new Thickness(20, 8, 20, 22) };
             SetPaused(false);
             Loaded += delegate { Place(); Pulse(); };
@@ -312,7 +346,7 @@ namespace Bontot
         {
             paused = p;
             pauseIcon.Source = p ? RecIcons.Play(Glyphs.Solid(Ink)) : RecIcons.Pause(Glyphs.Solid(Ink));
-            pause.ToolTip = p ? "Resume · Ctrl+Alt+P" : "Pause · Ctrl+Alt+P";
+            pause.ToolTip = (p ? "Resume · " : "Pause · ") + RecShortcut.With("P");
             dot.Fill = Glyphs.Solid(p ? Color.FromRgb(0xFF, 0xB0, 0x20) : Red);
             if (IsLoaded) Pulse();
         }
@@ -334,7 +368,17 @@ namespace Bontot
             Rect a = Anchor();
             double s = Scale, w = ActualWidth * s, h = ActualHeight * s;
             if (w <= 0 || h <= 0) return;
-            PlacePx(a.X - w / 2, a.Y, w, h);
+            double x = a.X - w / 2 + Offset.X, y = a.Y + Offset.Y;
+            if (Bounds != null)
+            {
+                // the window is larger than the capsule (room for its shadow): keep the capsule itself on screen
+                RECT b = Bounds();
+                double l = 20 * s, t = 8 * s, r = 20 * s, btm = 22 * s;
+                double nx = Math.Max(b.Left - l, Math.Min(b.Right - w + r, x)), ny = Math.Max(b.Top - t, Math.Min(b.Bottom - h + btm, y));
+                Offset += new Vector(nx - x, ny - y);
+                x = nx; y = ny;
+            }
+            PlacePx(x, y, w, h);
         }
     }
 }

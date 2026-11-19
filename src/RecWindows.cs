@@ -508,7 +508,7 @@ namespace Bontot
 
     /// <summary>3 · 2 · 1 in the middle of the recorded screen before the recording starts (never recorded).
     /// Clicks go through it to the app below (people often click into the app they're about to record);
-    /// Ctrl+Alt+R or the pill's stop button cancels.</summary>
+    /// The record key or the pill's stop button cancels.</summary>
     internal sealed class RecCountdown : RecGlass
     {
         readonly TextBlock number = new TextBlock();
@@ -528,7 +528,7 @@ namespace Bontot
             number.VerticalAlignment = VerticalAlignment.Center;
             var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             stack.Children.Add(number);
-            stack.Children.Add(new TextBlock { Text = "Ctrl+Alt+R to cancel", Foreground = Glyphs.Solid(Dim), FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, -4, 0, 0) });
+            stack.Children.Add(new TextBlock { Text = RecShortcut.Record + " to cancel", Foreground = Glyphs.Solid(Dim), FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, -4, 0, 0) });
             disc = new Border
             {
                 Width = 150, Height = 150, CornerRadius = new CornerRadius(75), Background = Glyphs.Solid(Color.FromArgb(0xD8, 0x10, 0x14, 0x22)),
@@ -671,6 +671,168 @@ namespace Bontot
                 return d.GetResult().GetDisplayName(0x80058000 /* file system path */);
             }
             catch (Exception ex) { Program.Log(ex); return null; }
+        }
+    }
+}
+
+namespace Bontot
+{
+    /// <summary>
+    /// Choose the window to record by pointing at it: the window under the pointer lights up in the accent colour
+    /// with its app's name, everything else dims; a click takes it, Esc or a right-click leaves. Only windows the
+    /// recorder can take (the ones it was given) light up. Covers every display.
+    /// </summary>
+    internal sealed class WindowPicker : RecGlass
+    {
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmRect(IntPtr h, int attr, out RECT r, int size);
+        [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+
+        readonly Dictionary<IntPtr, Tuple<string, ImageSource>> pickable;
+        readonly Canvas canvas = new Canvas();
+        readonly System.Windows.Shapes.Path shade;
+        readonly Border frame, label;
+        readonly TextBlock labelText;
+        readonly Image labelIcon;
+        readonly Border hint;
+        readonly RECT hintScreen;
+        readonly DispatcherTimer timer;
+        readonly uint me = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+        int vx, vy;
+        IntPtr over;
+        RECT overRect;
+        bool finished;
+
+        public event Action<IntPtr> Done;    // IntPtr.Zero: cancelled
+
+        public WindowPicker(Dictionary<IntPtr, Tuple<string, ImageSource>> pickable, RECT hintOn) : base(false)
+        {
+            this.pickable = pickable;
+            hintScreen = hintOn;
+            Title = "Choose the window to record";
+            Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));   // catches the mouse everywhere
+            shade = new System.Windows.Shapes.Path { Fill = new SolidColorBrush(Color.FromArgb(0x70, 0, 0, 0)), IsHitTestVisible = false };
+            Color ac = Glyphs.Accent;
+            frame = new Border
+            {
+                BorderBrush = Glyphs.Solid(ac), BorderThickness = new Thickness(3), CornerRadius = new CornerRadius(9),
+                Background = new SolidColorBrush(Color.FromArgb(0x1C, ac.R, ac.G, ac.B)),
+                Visibility = Visibility.Collapsed, IsHitTestVisible = false
+            };
+            labelIcon = new Image { Width = 18, Height = 18, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+            labelText = new TextBlock { Foreground = Brushes.White, FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 520, TextTrimming = TextTrimming.CharacterEllipsis };
+            var lrow = new StackPanel { Orientation = Orientation.Horizontal };
+            lrow.Children.Add(labelIcon);
+            lrow.Children.Add(labelText);
+            label = Capsule(lrow, 12);
+            label.Padding = new Thickness(12, 7, 14, 7);
+            label.Visibility = Visibility.Collapsed;
+            label.IsHitTestVisible = false;
+            var htext = new TextBlock { Text = "Click a window to record it  ·  Esc to cancel", Foreground = Brushes.White, FontSize = 14 };
+            hint = Capsule(htext, 18);
+            hint.Padding = new Thickness(18, 9, 18, 9);
+            hint.IsHitTestVisible = false;
+            canvas.Children.Add(shade);
+            canvas.Children.Add(frame);
+            canvas.Children.Add(label);
+            canvas.Children.Add(hint);
+            Content = canvas;
+
+            Loaded += delegate
+            {
+                vx = GetSystemMetrics(76); vy = GetSystemMetrics(77);
+                PlacePx(vx, vy, GetSystemMetrics(78), GetSystemMetrics(79));
+                Activate();
+                Focus();
+                Dispatcher.BeginInvoke(new Action(Update), DispatcherPriority.Loaded);
+            };
+            timer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(30) };
+            timer.Tick += delegate { Update(); };
+            timer.Start();
+            MouseLeftButtonUp += delegate { Update(); if (over != IntPtr.Zero) Finish(over); };
+            MouseRightButtonUp += delegate { Finish(IntPtr.Zero); };
+            KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape) Finish(IntPtr.Zero); };
+            Deactivated += delegate { Finish(IntPtr.Zero); };
+        }
+
+        /// <summary>The window under the pointer, front to back (this app's own windows skipped): a pickable one,
+        /// or nothing when something else is in front there.</summary>
+        IntPtr Under(POINT p, out RECT bounds)
+        {
+            bounds = new RECT();
+            for (IntPtr h = Native.GetWindow(Hwnd, 0 /* GW_HWNDFIRST */); h != IntPtr.Zero; h = Native.GetWindow(h, 2 /* GW_HWNDNEXT */))
+            {
+                if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) continue;
+                uint pid;
+                Native.GetWindowThreadProcessId(h, out pid);
+                if (pid == me) continue;
+                int cloaked;
+                if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0) continue;
+                RECT r;
+                if (DwmRect(h, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out r, Marshal.SizeOf(typeof(RECT))) != 0) continue;
+                if (r.Right - r.Left < 2 || r.Bottom - r.Top < 2) continue;
+                if (p.X < r.Left || p.X >= r.Right || p.Y < r.Top || p.Y >= r.Bottom) continue;
+                if (!pickable.ContainsKey(h)) return IntPtr.Zero;
+                bounds = r;
+                return h;
+            }
+            return IntPtr.Zero;
+        }
+
+        void Update()
+        {
+            if (finished || Hwnd == IntPtr.Zero || ActualWidth <= 0) return;
+            double s = Scale;
+            POINT p;
+            Native.GetCursorPos(out p);
+            RECT r;
+            IntPtr h = Under(p, out r);
+            Rect full = new Rect(0, 0, ActualWidth, ActualHeight);
+            if (h == IntPtr.Zero)
+            {
+                if (over != IntPtr.Zero || shade.Data == null)
+                {
+                    over = IntPtr.Zero;
+                    frame.Visibility = label.Visibility = Visibility.Collapsed;
+                    shade.Data = new RectangleGeometry(full);
+                }
+                Cursor = Cursors.Arrow;
+            }
+            else
+            {
+                if (h != over || !r.Equals(overRect))
+                {
+                    over = h; overRect = r;
+                    Rect w = new Rect((r.Left - vx) / s, (r.Top - vy) / s, (r.Right - r.Left) / s, (r.Bottom - r.Top) / s);
+                    var g = new GeometryGroup { FillRule = FillRule.EvenOdd };
+                    g.Children.Add(new RectangleGeometry(full));
+                    g.Children.Add(new RectangleGeometry(w, 8, 8));
+                    shade.Data = g;
+                    Canvas.SetLeft(frame, w.X - 1.5); Canvas.SetTop(frame, w.Y - 1.5);
+                    frame.Width = w.Width + 3; frame.Height = w.Height + 3;
+                    var info = pickable[h];
+                    labelText.Text = info.Item1;
+                    labelIcon.Source = info.Item2;
+                    labelIcon.Visibility = info.Item2 != null ? Visibility.Visible : Visibility.Collapsed;
+                    label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    Size ls = label.DesiredSize;
+                    Canvas.SetLeft(label, w.X + (w.Width - ls.Width) / 2);
+                    Canvas.SetTop(label, Math.Max(8, w.Y + Math.Min(w.Height * 0.5, 72) - ls.Height / 2));
+                    frame.Visibility = label.Visibility = Visibility.Visible;
+                }
+                Cursor = Cursors.Hand;
+            }
+            hint.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Canvas.SetLeft(hint, ((hintScreen.Left + hintScreen.Right) / 2.0 - vx) / s - hint.DesiredSize.Width / 2);
+            Canvas.SetTop(hint, (hintScreen.Bottom - vy) / s - hint.DesiredSize.Height - 150);
+        }
+
+        void Finish(IntPtr h)
+        {
+            if (finished) return;
+            finished = true;
+            timer.Stop();
+            Close();
+            if (Done != null) Done(h);
         }
     }
 }

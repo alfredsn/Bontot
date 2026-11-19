@@ -484,8 +484,8 @@ namespace Bontot
             sessionNotify = WTSRegisterSessionNotification(hwnd, 0);   // unlock -> re-arm the keyboard hook
             if (!Native.RegisterHotKey(hwnd, 1, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, 0x44))
                 Program.Log("Hotkey Ctrl+Alt+D is already used by another app");
-            if (!Native.RegisterHotKey(hwnd, HkRecord, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, 0x52))
-                Program.Log("Hotkey Ctrl+Alt+R is already used by another app");
+            if (!RecRegisterKey())
+                Program.Log("Hotkey " + RecShortcut.Record + " is already used by another app");
             fgProc = OnForeground;
             fgHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, fgProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
             PlaceOnMonitor();

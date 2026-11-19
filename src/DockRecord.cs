@@ -45,6 +45,7 @@ namespace Bontot
         IntPtr recWin;
         Int32Rect recCrop;
         RECT recScreen;                 // the monitor being recorded (physical pixels)
+        Vector recPillOffset;           // where the pill was moved to (for the next recording too)
         RECT recAreaSeen;
         RecLayout recLayout;            // the layout as the user set it (with the camera even when it's off)
         List<CamDevice> recCams = new List<CamDevice>(), recMics = new List<CamDevice>();
@@ -141,12 +142,12 @@ namespace Bontot
         {
             if (Recording)
             {
-                Item(m, "Stop and save", "Ctrl+Alt+R", RecStopping ? null : (Action)delegate { RecStop(false); });
-                Item(m, rec.Paused ? "Resume" : "Pause", "Ctrl+Alt+P", RecStopping ? null : (Action)RecPause);
+                Item(m, "Stop and save", RecShortcut.Record, RecStopping ? null : (Action)delegate { RecStop(false); });
+                Item(m, rec.Paused ? "Resume" : "Pause", RecShortcut.With("P"), RecStopping ? null : (Action)RecPause);
                 Item(m, "Stop and delete", null, RecStopping ? null : (Action)delegate { RecStop(true); });
                 return;
             }
-            Item(m, "Open the recording bar", "Ctrl+Alt+R", OpenRecBar);
+            Item(m, "Open the recording bar", RecShortcut.Record, OpenRecBar);
             m.Items.Add(new Separator());
             Item(m, "Record entire screen", null, rec != null ? null : (Action)delegate { RecQuick(0, IntPtr.Zero); });
             var wins = new MenuItem { Header = "Record a window" };
@@ -160,7 +161,7 @@ namespace Bontot
             m.Items.Add(wins);
             Item(m, "Record part of the screen…", null, rec != null ? null : (Action)delegate { RecQuick(2, IntPtr.Zero); });
             m.Items.Add(new Separator());
-            Check(Item(m, "Camera", "Ctrl+Alt+C", delegate { Config.RecCam = !Config.RecCam; Config.SaveSettings(); }), Config.RecCam);
+            Check(Item(m, "Camera", RecShortcut.With("C"), delegate { Config.RecCam = !Config.RecCam; Config.SaveSettings(); }), Config.RecCam);
             Check(Item(m, "Record computer sound", null, delegate { Config.RecSound = !Config.RecSound; Config.SaveSettings(); }), Config.RecSound);
             Check(Item(m, "Record microphone", null, delegate { Config.RecMic = !Config.RecMic; Config.SaveSettings(); }), Config.RecMic);
             Check(Item(m, "Show the pointer", null, delegate { Config.RecPointer = !Config.RecPointer; Config.SaveSettings(); }), Config.RecPointer);
@@ -219,7 +220,12 @@ namespace Bontot
             recBar.RecordClicked = RecStart;
             recBar.CloseClicked = RecClose;
             recBar.NoticeClicked = delegate { if (rec != null && rec.Status.CamState == RecCamState.Denied) ShellOpen("ms-settings:privacy-webcam", null); };
-            recBar.Screen.Click = delegate { RecSetTarget(0, IntPtr.Zero); };
+            recBar.Screen.Click = delegate
+            {
+                // one display: just that; more: which one (the bar, camera and editor move along)
+                if (RecMonitors().Count > 1) ScreenMenu(recBar.Screen);
+                else RecSetTarget(0, IntPtr.Zero);
+            };
             recBar.Window.Click = delegate { WindowMenu(recBar.Window); };
             recBar.Area.Click = PickRegion;
             recBar.Camera.Click = delegate { CameraMenu(recBar.Camera); };
@@ -562,10 +568,50 @@ namespace Bontot
 
         // ================================================================== hotkeys
 
-        void RecKeys(bool session)
+        bool recSessionKeys, recKeyFree;
+
+        /// <summary>Registers the record key from the settings; false when another app holds it.</summary>
+        bool RecRegisterKey()
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            Native.UnregisterHotKey(hwnd, HkRecord);
+            recKeyFree = Native.RegisterHotKey(hwnd, HkRecord, Config.RecKeyMods | Native.MOD_NOREPEAT, Config.RecKeyVk);
+            return recKeyFree;
+        }
+
+        /// <summary>Settings: lets go of the record key while a new one is being typed (so it reaches the window).</summary>
+        public void RecPauseKey(bool paused)
         {
             if (hwnd == IntPtr.Zero) return;
-            uint mods = Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT;
+            if (paused) { Native.UnregisterHotKey(hwnd, HkRecord); if (recSessionKeys) RecKeys(false, true); }
+            else { RecRegisterKey(); if (rec != null && !recSessionKeys) RecKeys(true); }
+        }
+
+        /// <summary>Settings: a new record key. Null when it is in place; otherwise why not (the old one stays).</summary>
+        public string RecSetShortcut(uint mods, uint vk)
+        {
+            string why = RecShortcut.Problem(mods, vk);
+            if (why != null) return why;
+            uint oldMods = Config.RecKeyMods, oldVk = Config.RecKeyVk;
+            Config.RecKeyMods = mods; Config.RecKeyVk = vk;
+            if (hwnd != IntPtr.Zero && !RecRegisterKey())
+            {
+                Config.RecKeyMods = oldMods; Config.RecKeyVk = oldVk;
+                RecRegisterKey();
+                return RecShortcut.Text(mods, vk) + " is already used by another app";
+            }
+            Config.SaveSettings();
+            if (rec != null) { RecKeys(false); RecKeys(true); }
+            return null;
+        }
+
+        void RecKeys(bool session) { RecKeys(session, false); }
+
+        void RecKeys(bool session, bool keepState)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            if (!keepState) recSessionKeys = session;
+            uint mods = Config.RecKeyMods | Native.MOD_NOREPEAT;
             if (session)
             {
                 Native.RegisterHotKey(hwnd, HkPause, mods, 0x50);    // P
@@ -580,7 +626,7 @@ namespace Bontot
             }
         }
 
-        /// <summary>Ctrl+Alt+R opens the bar, records, and stops; the others work while the bar or a recording is up.</summary>
+        /// <summary>The record key opens the bar, records, and stops; the others work while the bar or a recording is up.</summary>
         void RecHotkey(int id)
         {
             if (id == HkRecord)
@@ -728,7 +774,7 @@ namespace Bontot
                 if (Native.IsIconic(window)) Native.ShowWindowAsync(window, Native.SW_RESTORE);
                 WindowCtl.Activate(window);
             }
-            else if (mode == 0) recScreen = mon;
+            else if (mode == 0 && !RecMonitors().Contains(recScreen)) recScreen = mon;
             RecTargetChanged();
             if (recBar != null) { recBar.Notice(null, null); recBar.Place(); recBar.Activate(); }
         }
@@ -775,6 +821,7 @@ namespace Bontot
         {
             if (recBar == null || rec == null) return;
             recBar.Screen.Selected = recMode == 0;
+            recBar.Screen.Menu = RecMonitors().Count > 1;
             recBar.Window.Selected = recMode == 1;
             recBar.Area.Selected = recMode == 2;
             bool cam = RecHasCamera;
@@ -826,10 +873,45 @@ namespace Bontot
 
         static void Open(ContextMenu m) { if (m.Items.Count > 0) m.IsOpen = true; }
 
+        /// <summary>The displays, left to right (physical pixels).</summary>
+        internal static Func<List<RECT>> RecMonitorsOverride;   // tests
+        static List<RECT> RecMonitors()
+        {
+            if (RecMonitorsOverride != null) return RecMonitorsOverride();
+            var list = new List<RECT>();
+            RecNative.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr m, IntPtr dc, ref RECT r, IntPtr d) { list.Add(r); return true; }, IntPtr.Zero);
+            list.Sort(delegate(RECT a, RECT b) { return a.Left != b.Left ? a.Left.CompareTo(b.Left) : a.Top.CompareTo(b.Top); });
+            return list;
+        }
+
+        void ScreenMenu(FrameworkElement anchor)
+        {
+            var m = RecMenu(anchor);
+            List<RECT> mons = RecMonitors();
+            for (int i = 0; i < mons.Count; i++)
+            {
+                RECT r = mons[i];
+                string note = (r.Right - r.Left) + " × " + (r.Bottom - r.Top) + (r.Left == 0 && r.Top == 0 ? " · main" : "") + (r.Equals(mon) ? " · dock" : "");
+                RecItem(m, m, "Display " + (i + 1), note, recMode == 0 && r.Equals(recScreen), delegate
+                {
+                    recScreen = r;
+                    RecSetTarget(0, IntPtr.Zero);
+                });
+            }
+            Open(m);
+        }
+
         void WindowMenu(FrameworkElement anchor)
         {
             var m = RecMenu(anchor);
-            foreach (var w in RecWindowsList())
+            List<Tuple<IntPtr, string, ImageSource>> wins = RecWindowsList();
+            if (wins.Count > 0)
+            {
+                RecItem(m, m, "Choose on screen…", null, false, delegate { PickWindow(wins); })
+                    .ToolTip = "Point at a window and click it";
+                m.Items.Add(new Separator());
+            }
+            foreach (var w in wins)
             {
                 IntPtr h = w.Item1;
                 var mi = RecItem(m, m, Shorten(w.Item2, 60), Native.IsIconic(h) ? "minimized" : null, recMode == 1 && recWin == h, delegate { RecSetTarget(1, h); });
@@ -839,10 +921,24 @@ namespace Bontot
             Open(m);
         }
 
+        void PickWindow(List<Tuple<IntPtr, string, ImageSource>> wins)
+        {
+            var pickable = new Dictionary<IntPtr, Tuple<string, ImageSource>>();
+            foreach (var w in wins) pickable[w.Item1] = Tuple.Create(w.Item2, w.Item3);
+            var picker = new WindowPicker(pickable, recScreen);
+            picker.Done += delegate(IntPtr h)
+            {
+                if (rec == null || Recording) return;
+                if (h != IntPtr.Zero) RecSetTarget(1, h);
+                else if (recBar != null) recBar.Activate();
+            };
+            picker.Show();
+        }
+
         void CameraMenu(FrameworkElement anchor)
         {
             var m = RecMenu(anchor);
-            RecItem(m, m, "No camera", "Ctrl+Alt+C", !Config.RecCam, delegate { if (Config.RecCam) RecToggleCamera(); });
+            RecItem(m, m, "No camera", RecShortcut.With("C"), !Config.RecCam, delegate { if (Config.RecCam) RecToggleCamera(); });
             string current = RecCameraLink();
             foreach (var c in recCams)
             {
@@ -962,7 +1058,7 @@ namespace Bontot
             for (int i = 0; i < RecPresets.Count; i++)
             {
                 int p = i;
-                var mi = RecItem(m, m, RecPresets.Names[i], "Ctrl+Alt+" + (i + 1), recLayout.Preset == i, delegate { RecApplyPreset(p); });
+                var mi = RecItem(m, m, RecPresets.Names[i], RecShortcut.With((i + 1).ToString()), recLayout.Preset == i, delegate { RecApplyPreset(p); });
                 mi.ToolTip = RecPresets.Hints[i];
             }
             m.Items.Add(new Separator());
@@ -1082,6 +1178,9 @@ namespace Bontot
             if (recPill != null) return;
             recPill = new RecPill();
             recPill.Anchor = PillAnchor;
+            recPill.Bounds = delegate { return WorkAreaOf(recScreen); };
+            recPill.Offset = recPillOffset;
+            recPill.Moved = delegate(Vector v) { recPillOffset = v; };
             recPill.PauseClicked = RecPause;
             recPill.StopClicked = delegate { RecStop(false); };
             recPill.LayoutClicked = delegate { if (recPill != null && RecHasCamera) LayoutMenu(recPill, true); };
