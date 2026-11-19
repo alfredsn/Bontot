@@ -36,6 +36,7 @@ namespace Bontot
         RecBubble recBubble;
         RecGuides recGuides;
         RecCountdown recCount;
+        RecEditor recEditor;
         bool recArmed;                  // the record button was pressed: counting down, recording or saving
         bool recAutoStart;              // quick start from the menu: record as soon as the recorder is ready
         bool recReopen;                 // the countdown was cancelled: back to the bar afterwards
@@ -401,6 +402,7 @@ namespace Bontot
         void RecPreview()
         {
             if (recBubble != null && rec != null) recBubble.Picture(rec.Preview, rec.Status.CamState);
+            if (recEditor != null && rec != null) recEditor.Picture(rec.Preview);
         }
 
         // ================================================================== record, pause, stop
@@ -419,6 +421,7 @@ namespace Bontot
             catch (Exception ex) { ShowHint("Couldn't start recording", ex.Message, 5000, RecIndex()); return; }
             recArmed = true;
             if (recBar != null) { var b = recBar; recBar = null; b.Close(); }
+            if (recEditor != null) { var e = recEditor; recEditor = null; e.Close(); }
             if (recMode == 1)
             {
                 if (Native.IsIconic(recWin)) Native.ShowWindowAsync(recWin, Native.SW_RESTORE);
@@ -520,6 +523,7 @@ namespace Bontot
         void RecCloseWindows()
         {
             if (recCount != null) { var c = recCount; recCount = null; c.Stop(); }
+            if (recEditor != null) { var e = recEditor; recEditor = null; try { e.Close(); } catch (Exception) { } }
             if (recBar != null) { var b = recBar; recBar = null; try { b.Close(); } catch (Exception) { } }
             if (recPill != null) { var p = recPill; recPill = null; try { p.Close(); } catch (Exception) { } }
             if (recBubble != null) { var b = recBubble; recBubble = null; try { b.Close(); } catch (Exception) { } }
@@ -625,6 +629,7 @@ namespace Bontot
         {
             recLayout = l;
             if (rec != null) rec.WriteLayout(RecEffective());
+            if (recEditor != null) recEditor.Refresh();
             if (!dragging)
             {
                 RecLayout keep = l;
@@ -948,6 +953,8 @@ namespace Bontot
         void LayoutMenu(FrameworkElement anchor, bool recording)
         {
             var m = RecMenu(anchor);
+            RecItem(m, m, "Edit layout…", null, false, RecHasCamera ? (Action)OpenRecEditor : null);
+            m.Items.Add(new Separator());
             for (int i = 0; i < RecPresets.Count; i++)
             {
                 int p = i;
@@ -1028,6 +1035,37 @@ namespace Bontot
             });
             RecItem(m, m, "Recording settings…", null, false, delegate { OpenSettings("record"); });
             Open(m);
+        }
+
+        /// <summary>The layout editor: both layers in a small copy of the video, live.</summary>
+        void OpenRecEditor()
+        {
+            if (rec == null) return;
+            if (recEditor != null) { recEditor.Activate(); return; }
+            var ed = new RecEditor(RecAspect());
+            ed.Get = delegate { return recLayout; };
+            ed.Set = RecSetLayout;
+            ed.Preset = RecApplyPreset;
+            ed.SaveCustom = delegate
+            {
+                int slot = Array.FindIndex(Config.RecCustom, string.IsNullOrEmpty);
+                if (slot < 0) slot = Config.RecCustom.Length - 1;
+                RecLayout keep = recLayout;
+                keep.Fast = 0;
+                Config.RecCustom[slot] = RecLayoutText.Write(keep);
+                Config.SaveSettings();
+                ShowHint("Layout saved", "As Custom " + (slot + 1) + " · find it in the Layout menu", 2500, RecIndex());
+            };
+            ed.Closed += delegate { if (ReferenceEquals(recEditor, ed)) recEditor = null; };
+            ed.Loaded += delegate { ed.PlaceOn(recScreen); };
+            ed.SizeChanged += delegate { ed.PlaceOn(recScreen); };
+            recEditor = ed;
+            // the screen as it is now (the recorder's own windows don't show in it)
+            ed.Screenshot(RecShot.Take(RecArea(), 1600));
+            if (rec.Preview != null) ed.Picture(rec.Preview);
+            ed.Refresh();
+            ed.Show();
+            ed.Activate();
         }
 
         // ================================================================== while recording
