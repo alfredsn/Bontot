@@ -299,7 +299,7 @@ namespace Bontot
         ScrollViewer page;
         DispatcherTimer liveColor;                // coalesces colour-wheel drags into one dock update per frame
         Popup colorPop;
-        FrameworkElement islandCard;
+        FrameworkElement islandCard, recordCard;
         TextBlock islandStatus;
 
         public SettingsWindow(DockWindow dock)
@@ -382,6 +382,7 @@ namespace Bontot
             BuildLook(Card(right, "Look", "Size, colours and glass"));
             BuildPins(Card(right, "Pinned apps", "Dock order from top/left to bottom/right"));
             BuildIsland(Card(right, "Media island", "What's playing in any app, at the top of the screen"));
+            BuildRecording(Card(left, "Screen recording", "Click the dock item for the recording bar · Ctrl+Alt+R"));
             var sv = new ScrollViewer { Content = cols, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Padding = new Thickness(0, 0, 4, 0) };
             sv.PanningMode = PanningMode.VerticalOnly;
             page = sv;
@@ -803,7 +804,7 @@ namespace Bontot
             ToggleRow(card, "quick", "Quick settings", "Wi‑Fi, Bluetooth, microphone, sound and brightness in one click", () => Config.ShowQuick, v => { Config.ShowQuick = v; Restyle(); });
             ToggleRow(card, "tray", "System tray", "Apps running in the background (VPN, chat, sync): click for the app, right-click for its menu · Win+B. The Windows taskbar keeps its own while it is shown.",
                 () => Config.ShowTray, v => { Config.ShowTray = v; Restyle(); });
-            ToggleRow(card, "record", "Screen recording", "Record the screen, a window or a part of it, with sound · videos go to Videos > Screen Recordings",
+            ToggleRow(card, "record", "Screen recording", "The screen, a window or a part of it, with your camera and sound · click it for the recording bar, or Ctrl+Alt+R",
                 () => Config.ShowRecord, v => { Config.ShowRecord = v; Restyle(); });
             ToggleRow(card, "desktops", "Virtual desktops", "Shows the desktop you're on while you have two or more · click for Task view, right-click to switch",
                 () => Config.ShowDesktops, v => { Config.ShowDesktops = v; Restyle(); });
@@ -1054,8 +1055,85 @@ namespace Bontot
         /// <summary>Scrolls a card into view (the island's menu opens its own settings).</summary>
         public void ShowSection(string section)
         {
-            if (section != "island" || islandCard == null) return;
-            Dispatcher.BeginInvoke(new Action(delegate { if (islandCard != null) islandCard.BringIntoView(); }), DispatcherPriority.Loaded);
+            FrameworkElement card = section == "island" ? islandCard : section == "record" ? recordCard : null;
+            if (card == null) return;
+            Dispatcher.BeginInvoke(new Action(delegate { card.BringIntoView(); }), DispatcherPriority.Loaded);
+        }
+
+        // ---------- screen recording ----------
+
+        void BuildRecording(StackPanel card)
+        {
+            recordCard = (FrameworkElement)card.Parent;
+            Action changed = delegate { dock.RecSettingsChanged(); SaveSoon(); };
+
+            Section(card, "Video");
+            SegmentRow(card, "recquality", "Quality", new[] { 0, 1, 2 }, new[] { "Standard", "High", "Best" }, () => Config.RecQuality, v => { Config.RecQuality = v; changed(); })
+                .Text = "Best keeps fine text sharp even when a lot moves; it makes bigger files.";
+            SegmentRow(card, "recres", "Size", new[] { 0, 1440, 1080, 720 }, new[] { "As on screen", "1440p", "1080p", "720p" }, () => Config.RecMaxHeight, v => { Config.RecMaxHeight = v; changed(); })
+                .Text = "Larger screens are scaled down to this height; smaller ones stay as they are.";
+            SegmentRow(card, "recfps", "Frame rate", new[] { 30, 60 }, new[] { "30 fps", "60 fps" }, () => Config.RecFps, v => { Config.RecFps = v; changed(); })
+                .Text = "60 for motion and games, 30 for smaller files.";
+            ToggleRow(card, "rechevc", "Smaller files (HEVC)", "About half the size at the same quality. Some older players and websites can't play it.", () => Config.RecHevc, v => { Config.RecHevc = v; changed(); });
+            ToggleRow(card, "recpointer", "Show the pointer", null, () => Config.RecPointer, v => { Config.RecPointer = v; changed(); });
+
+            Section(card, "Camera");
+            ToggleRow(card, "reccam", "Camera in the recording", "Choose the camera, where it goes and its shape in the recording bar", () => Config.RecCam, v => { Config.RecCam = v; changed(); });
+            SegmentRow(card, "reccamh", "Camera quality", new[] { 720, 1080 }, new[] { "720p", "1080p" }, () => Config.RecCamHeight, v => { Config.RecCamHeight = v; changed(); })
+                .Text = "1080p looks better when the camera is large; 720p is lighter on older computers.";
+            SliderRow(card, "recsync", "Lip sync", -200, 400, 10, () => Config.RecSyncMs, v => { Config.RecSyncMs = (int)v; changed(); },
+                v => v == 0 ? "automatic" : (v > 0 ? "voice " + v + " ms later" : "voice " + (-v) + " ms earlier"));
+
+            Section(card, "Sound");
+            ToggleRow(card, "recsound", "Computer sound", "What you hear: apps, videos, calls", () => Config.RecSound, v => { Config.RecSound = v; changed(); });
+            ToggleRow(card, "recmic", "Microphone", "Choose which one in the recording bar", () => Config.RecMic, v => { Config.RecMic = v; changed(); });
+            ToggleRow(card, "rectracks", "Separate sound tracks", "Also puts the computer's sound and the microphone on tracks of their own, for editing", () => Config.RecTracks, v => { Config.RecTracks = v; changed(); });
+
+            Section(card, "While recording");
+            SegmentRow(card, "reccount", "Countdown", new[] { 0, 3, 5, 10 }, new[] { "None", "3 s", "5 s", "10 s" }, () => Config.RecCountdown, v => { Config.RecCountdown = v; SaveSoon(); })
+                .Text = "Click the countdown to cancel.";
+            ToggleRow(card, "rechidedock", "Keep the dock out of the video", "You still see it; the recording doesn't", () => Config.RecHideDock, v => { Config.RecHideDock = v; SaveSoon(); });
+
+            Section(card, "Saving");
+            SegmentRow(card, "recafter", "After saving", new[] { 0, 1, 2 }, new[] { "Just a notice", "Show in folder", "Play it" }, () => Config.RecAfter, v => { Config.RecAfter = v; SaveSoon(); });
+            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            var change = new Button { Content = "Change…", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 0, 0) };
+            var reset = new Button { Content = "Default", Style = (Style)Resources["Link"], VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, -4, 0) };
+            DockPanel.SetDock(reset, System.Windows.Controls.Dock.Right);
+            DockPanel.SetDock(change, System.Windows.Controls.Dock.Right);
+            row.Children.Add(reset);
+            row.Children.Add(change);
+            var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            text.Children.Add(new TextBlock { Text = "Save to" });
+            var where = new TextBlock { Foreground = Dim(), FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis };
+            text.Children.Add(where);
+            row.Children.Add(text);
+            card.Children.Add(row);
+            readers["recfolder"] = delegate
+            {
+                where.Text = string.IsNullOrEmpty(Config.RecFolder) ? "Videos > Screen Recordings" : Config.RecFolder;
+                where.ToolTip = where.Text;
+                reset.Visibility = string.IsNullOrEmpty(Config.RecFolder) ? Visibility.Collapsed : Visibility.Visible;
+            };
+            change.Click += delegate
+            {
+                string start = string.IsNullOrEmpty(Config.RecFolder) ? Environment.GetFolderPath(Environment.SpecialFolder.MyVideos) : Config.RecFolder;
+                string picked = FolderPicker.Pick(new System.Windows.Interop.WindowInteropHelper(this).Handle, "Save screen recordings to", start);
+                if (picked == null) return;
+                Config.RecFolder = picked;
+                readers["recfolder"]();
+                SaveSoon();
+            };
+            reset.Click += delegate { Config.RecFolder = ""; readers["recfolder"](); SaveSoon(); };
+        }
+
+        void Section(StackPanel card, string title)
+        {
+            card.Children.Add(new TextBlock
+            {
+                Text = title.ToUpperInvariant(), Foreground = Dim(), FontSize = 10.5, FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, card.Children.Count > 2 ? 12 : 0, 0, 6)
+            });
         }
 
         // ---------- applying ----------

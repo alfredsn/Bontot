@@ -300,7 +300,7 @@ namespace Bontot
                 if (t.Id == "downloads" || t.Id == "folder") { KeyboardStack(t); return; }   // Win+n: the Downloads (or a folder) stack
                 if (t.Id == "quick") { KeyboardQuick(t); return; }               // Win+n: the Quick settings panel
                 if (t.Id == "tray") { KeyboardTray(t); return; }                 // Win+n: the System tray panel
-                if (t.Id == "record") { if (Recording) StopRecording(false); else KeyboardMenu(t); return; }   // Win+n: options, or stop
+                if (t.Id == "record") { if (Recording) RecStop(false); else KeyboardMenu(t); return; }   // Win+n: options, or stop
                 if (t.Id == "trayicon") { if (alt) TrayTileMenu(t, true); else TrayTileClick(t, true); return; }   // a tray icon in the dock
                 if (t.Kind == "builtin" && t.Key == null) { Primary(t, false); return; }   // Desktops, Recycle Bin, clock…: same as a click
                 if (shift || t.Windows.Count == 0) { KeyLaunch(t); return; }     // Win+Shift+n: new window

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -7,11 +9,16 @@ using System.Threading;
 namespace Bontot
 {
     /// <summary>
-    /// The recorder process: "Bontot.exe --record key=value…". It runs apart from the dock, so a driver or encoder
-    /// failure can never take the dock (or the taskbar it replaces) down with it.
+    /// The recorder process: "Bontot.exe --record control=… report=… job=… [shared=…] [parent=pid]". It runs apart
+    /// from the dock, so a driver, camera or encoder failure can never take the dock (or the taskbar it replaces)
+    /// down with it.
     ///
-    /// The dock creates three named events before starting it (control=&lt;name&gt;: name.stop, name.pause, name.resume)
-    /// and reads the outcome from the report file (report=&lt;file&gt;): "saved &lt;path&gt;", or "error &lt;reason&gt;".
+    /// It starts in standby as soon as the recording bar opens: the camera and microphone come up (the dock shows
+    /// the camera picture and the levels from shared memory), so pressing Record starts the video at once. The dock
+    /// talks through named events: control.start, .stop, .pause, .resume and .config (re-read the job file: another
+    /// camera, the microphone on or off…). The outcome goes to the report file: "ready", "started", "saved &lt;path&gt;",
+    /// "cancelled" or "error &lt;reason&gt;". Without a .start event (tests, old docks) it records straight away.
+    ///
     /// The video is written as fragmented MP4 while recording (a crash or power cut still leaves a playable file),
     /// then rewritten as a regular MP4 without re-encoding (every editor and phone takes that).
     /// </summary>
@@ -19,89 +26,286 @@ namespace Bontot
     {
         static string logFile;
 
+        sealed class Ctl
+        {
+            public EventWaitHandle Stop, Pause, Resume, Start, Config, Go;
+            public WaitHandle Parent;
+            public string Report, JobFile;
+            public RecChannel Channel;
+        }
+
         public static int Run(string[] args)
         {
-            RecJob job;
-            string control, report, error;
-            if (!Parse(args, out job, out control, out report, out error))
+            var ctl = new Ctl();
+            string control = null, shared = null;
+            int parent = 0;
+            var cli = new List<string>();
+            for (int i = 1; i < args.Length; i++)
             {
-                Report(report, "error " + error);
-                return 2;
+                int eq = args[i].IndexOf('=');
+                if (eq <= 0) continue;
+                string k = args[i].Substring(0, eq).ToLowerInvariant(), v = args[i].Substring(eq + 1);
+                switch (k)
+                {
+                    case "control": control = v; break;
+                    case "report": ctl.Report = v; break;
+                    case "job": ctl.JobFile = v; break;
+                    case "shared": shared = v; break;
+                    case "parent": int.TryParse(v, out parent); break;
+                    default: cli.Add(args[i]); break;
+                }
             }
             logFile = Path.Combine(Config.Dir, "recorder.log");
             try { if (File.Exists(logFile) && new FileInfo(logFile).Length > 512 * 1024) File.Delete(logFile); } catch (Exception) { }
-            Log("---- " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " recording to " + job.Out);
+            Log("---- " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " recorder " + typeof(RecEngine).Assembly.GetName().Version);
 
-            EventWaitHandle stopEv = null, pauseEv = null, resumeEv = null;
+            RecJob job;
+            string error;
+            if (!ReadJob(ctl.JobFile, cli, out job, out error)) { Report(ctl.Report, "error " + error); return 2; }
+            if (string.IsNullOrEmpty(control)) { Report(ctl.Report, "error No control channel"); return 2; }
+
             try
             {
-                stopEv = EventWaitHandle.OpenExisting(control + ".stop");
-                pauseEv = EventWaitHandle.OpenExisting(control + ".pause");
-                resumeEv = EventWaitHandle.OpenExisting(control + ".resume");
+                ctl.Stop = EventWaitHandle.OpenExisting(control + ".stop");
+                ctl.Pause = EventWaitHandle.OpenExisting(control + ".pause");
+                ctl.Resume = EventWaitHandle.OpenExisting(control + ".resume");
             }
             catch (Exception ex)
             {
                 Log("control events: " + ex.Message);
-                Report(report, "error The dock lost touch with the recorder");
+                Report(ctl.Report, "error The dock lost touch with the recorder");
                 return 3;
+            }
+            ctl.Start = Optional(control + ".start");
+            ctl.Config = Optional(control + ".config");
+            ctl.Go = Optional(control + ".go");
+            if (!string.IsNullOrEmpty(shared))
+            {
+                try { ctl.Channel = RecChannel.Open(shared); }
+                catch (Exception ex) { Log("shared memory: " + ex.Message); }
+            }
+            if (parent > 0)
+            {
+                try
+                {
+                    var p = Process.GetProcessById(parent);
+                    ctl.Parent = new ManualResetEvent(false) { SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(p.Handle, false) };
+                    GC.KeepAlive(p);
+                    parentProc = p;
+                }
+                catch (Exception ex) { Log("parent " + parent + ": " + ex.Message); }
             }
 
             int code = 0;
-            var thread = new Thread(delegate() { code = Record(job, stopEv, pauseEv, resumeEv, report); }) { Name = "Bontot.Recorder" };
-            thread.SetApartmentState(ApartmentState.MTA);   // Windows.Graphics.Capture and WASAPI from free-threaded code
+            var thread = new Thread(delegate() { code = Session(job, ctl); }) { Name = "Bontot.Recorder" };
+            thread.SetApartmentState(ApartmentState.MTA);   // Windows.Graphics.Capture, WASAPI and the camera from free-threaded code
             thread.Start();
             thread.Join();
+            if (ctl.Channel != null) ctl.Channel.Dispose();
             return code;
         }
 
-        static int Record(RecJob job, WaitHandle stopEv, WaitHandle pauseEv, WaitHandle resumeEv, string report)
+        static Process parentProc;   // kept so its handle stays valid while it is waited on
+
+        static EventWaitHandle Optional(string name)
+        {
+            try { return EventWaitHandle.OpenExisting(name); }
+            catch (Exception) { return null; }
+        }
+
+        // ------------------------------------------------------------------ one session: standby, then recording
+
+        static int Session(RecJob job, Ctl ctl)
+        {
+            var clock = new RecClock();
+            RecCamera camera = null;
+            RecAudio audio = null;
+            Thread aThread = null;
+            bool mfUp = false;
+            try
+            {
+                Com.Check(MF.MFStartup(MF.Version, 0), "Start Media Foundation");
+                mfUp = true;
+                camera = StartCamera(job, ctl.Channel);
+                audio = new RecAudio(job, clock, Log);
+                aThread = new Thread(audio.Run) { Name = "Bontot.Recorder.Audio", IsBackground = true, Priority = ThreadPriority.Highest };
+                aThread.SetApartmentState(ApartmentState.MTA);
+                aThread.Start();
+
+                if (ctl.Start != null)
+                {
+                    Report(ctl.Report, "ready");
+                    Log("standby" + (camera != null ? " with camera" : ""));
+                    var waits = new List<WaitHandle> { ctl.Stop, ctl.Start };
+                    if (ctl.Config != null) waits.Add(ctl.Config);
+                    if (ctl.Parent != null) waits.Add(ctl.Parent);
+                    WaitHandle[] arr = waits.ToArray();
+                    while (true)
+                    {
+                        int w = WaitHandle.WaitAny(arr, 40);
+                        Publish(ctl.Channel, camera, audio, clock, null);
+                        if (w == WaitHandle.WaitTimeout) continue;
+                        WaitHandle hit = arr[w];
+                        if (hit == ctl.Stop || hit == ctl.Parent)
+                        {
+                            Log(hit == ctl.Parent ? "the dock went away: standby ends" : "standby ends");
+                            Report(ctl.Report, "cancelled");
+                            return 0;
+                        }
+                        RecJob next;
+                        string error;
+                        if (!ReadJob(ctl.JobFile, null, out next, out error)) { Log("job: " + error); if (hit == ctl.Start) { Report(ctl.Report, "error " + error); return 2; } continue; }
+                        Apply(job, next, ref camera, audio, null, ctl.Channel);
+                        job = next;
+                        if (hit == ctl.Start) break;
+                    }
+                }
+                return Record(job, clock, ref camera, audio, aThread, ctl);
+            }
+            catch (RecException ex)
+            {
+                Log("failed: " + ex.Message + " (0x" + ex.Hr.ToString("X8") + ")");
+                Report(ctl.Report, "error " + Plain(ex));
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                Log("failed: " + ex);
+                Report(ctl.Report, "error The recording failed: " + ex.Message);
+                return 1;
+            }
+            finally
+            {
+                if (audio != null) audio.RequestStop();
+                if (aThread != null) aThread.Join(5000);
+                if (camera != null) { try { camera.Dispose(); } catch (Exception) { } }
+                if (mfUp) { try { MF.MFShutdown(); } catch (Exception) { } }
+            }
+        }
+
+        static RecCamera StartCamera(RecJob job, RecChannel channel)
+        {
+            if (string.IsNullOrEmpty(job.CameraLink)) return null;
+            var c = new RecCamera(job.CameraLink, job.CameraHeight, channel, Log);
+            c.Start();
+            return c;
+        }
+
+        /// <summary>A changed job, before or during the recording: another camera, sources on or off.</summary>
+        static void Apply(RecJob was, RecJob now, ref RecCamera camera, RecAudio audio, RecVideo video, RecChannel channel)
+        {
+            if ((now.CameraLink ?? "") != (was.CameraLink ?? "") || now.CameraHeight != was.CameraHeight)
+            {
+                Log("camera: " + (string.IsNullOrEmpty(now.CameraLink) ? "off" : "switching"));
+                RecCamera old = camera;
+                camera = StartCamera(now, channel);
+                if (video != null) video.Camera = camera;
+                if (old != null) { try { old.Dispose(); } catch (Exception) { } }
+            }
+            audio.Configure(now.SystemAudio, now.Mic, now.MicId);
+        }
+
+        static void Publish(RecChannel ch, RecCamera camera, RecAudio audio, RecClock clock, RecVideo video)
+        {
+            if (ch == null) return;
+            var st = new RecStatus();
+            if (camera != null)
+            {
+                st.CamState = camera.State;
+                st.CamW = camera.Width; st.CamH = camera.Height;
+                st.CamFps100 = camera.Fps100;
+                long l = camera.Latency;
+                st.CamLatencyMs = l < 0 ? -1 : (int)(l / 10000);
+            }
+            if (audio != null) { st.MicPeak = audio.MicPeak; st.SysPeak = audio.SysPeak; }
+            if (clock.Started)
+            {
+                st.Recording = 1;
+                long m = clock.Media(RecNative.Now());
+                st.Media = Math.Max(0, m);
+            }
+            if (video != null) { st.Frames = video.Frames; st.Dropped = video.Dropped; st.OutW = video.Width; st.OutH = video.Height; }
+            ch.WriteStatus(st);
+        }
+
+        static int Record(RecJob job, RecClock clock, ref RecCamera camera, RecAudio audio, Thread aThread, Ctl ctl)
         {
             // the fragmented file sits next to the final one while recording (".mp4" kept: Media Foundation goes by it)
             string finalOut = job.Out;
             string fragment = Path.Combine(Path.GetDirectoryName(finalOut), Path.GetFileNameWithoutExtension(finalOut) + ".recording.mp4");
-            job.Out = fragment;
-            var clock = new RecClock();
+            Log("recording to " + finalOut);
             RecVideo video = null;
-            RecAudio audio = null;
-            Thread vThread = null, aThread = null;
-            bool mfUp = false;
+            Thread vThread = null;
+            RecJob vjob = job.Clone();
+            vjob.Out = fragment;
             RecNative.timeBeginPeriod(1);
             RecNative.SetThreadExecutionState(RecNative.EsContinuous | RecNative.EsSystemRequired | RecNative.EsDisplayRequired);
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(finalOut));
-                Com.Check(MF.MFStartup(MF.Version, 0), "Start Media Foundation");
-                mfUp = true;
                 bool withAudio = job.SystemAudio || job.Mic;
-                video = new RecVideo(job, clock, Log);
+                video = new RecVideo(vjob, clock, Log) { Camera = camera, Channel = ctl.Channel };
                 video.Init(withAudio);
                 if (withAudio && video.Writer.HasAudio)
                 {
-                    audio = new RecAudio(job, clock, video.Writer, Log);
-                    aThread = new Thread(audio.Run) { Name = "Bontot.Recorder.Audio", IsBackground = true, Priority = ThreadPriority.Highest };
-                    aThread.SetApartmentState(ApartmentState.MTA);
-                    aThread.Start();
+                    // with the camera in the picture, the voice waits for the face
+                    long delay = 0;
+                    if (camera != null)
+                    {
+                        long lat = camera.Latency;
+                        int fps = Math.Max(1500, camera.Fps100);
+                        delay = (lat > 0 ? lat : 600000) + 10000000L * 100 / fps / 2;
+                    }
+                    delay = Math.Max(0, delay + job.SyncMs * 10000L);
+                    if (delay > 0) Log("microphone placed " + delay / 10000 + " ms later to match the camera");
+                    audio.Attach(video.Writer, delay);
                 }
                 vThread = new Thread(video.Run) { Name = "Bontot.Recorder.Video", IsBackground = true, Priority = ThreadPriority.AboveNormal };
                 vThread.SetApartmentState(ApartmentState.MTA);
+                if (ctl.Go != null && !WaitForGo(ctl, camera, audio, clock))
+                {
+                    Log("cancelled before the start");
+                    video.Dispose();
+                    video = null;
+                    try { File.Delete(fragment); } catch (Exception) { }
+                    Report(ctl.Report, "cancelled");
+                    return 0;
+                }
                 clock.Start(RecNative.Now());
                 vThread.Start();
-                Report(report, "started");
+                Report(ctl.Report, "started");
                 Log("recording");
 
                 // until the dock says stop, the source goes away, the disk fills up or something fails
-                var waits = new[] { stopEv, pauseEv, resumeEv };
+                var waits = new List<WaitHandle> { ctl.Stop, ctl.Pause, ctl.Resume };
+                if (ctl.Config != null) waits.Add(ctl.Config);
+                if (ctl.Parent != null) waits.Add(ctl.Parent);
+                WaitHandle[] arr = waits.ToArray();
                 string why = null;
                 DateTime diskAt = DateTime.UtcNow;
+                long until = job.Seconds > 0 ? RecNative.Now() + job.Seconds * 10000000L : long.MaxValue;
                 while (true)
                 {
-                    int w = WaitHandle.WaitAny(waits, 250);
-                    if (w == 0) break;
-                    if (w == 1) { clock.Pause(RecNative.Now()); Log("paused"); }
-                    if (w == 2) { clock.Resume(RecNative.Now()); Log("resumed"); }
+                    int w = WaitHandle.WaitAny(arr, 100);
+                    Publish(ctl.Channel, camera, audio, clock, video);
+                    if (w != WaitHandle.WaitTimeout)
+                    {
+                        WaitHandle hit = arr[w];
+                        if (hit == ctl.Stop) break;
+                        if (hit == ctl.Parent) { why = "The dock closed, so the recording was stopped and saved"; Log("the dock went away"); break; }
+                        if (hit == ctl.Pause) { clock.Pause(RecNative.Now()); Log("paused"); }
+                        if (hit == ctl.Resume) { clock.Resume(RecNative.Now()); Log("resumed"); }
+                        if (hit == ctl.Config)
+                        {
+                            RecJob next;
+                            string error;
+                            if (ReadJob(ctl.JobFile, null, out next, out error)) { Apply(job, next, ref camera, audio, video, ctl.Channel); job = next; }
+                        }
+                    }
                     if (video.Failure != null) { why = video.Failure; break; }
                     if (video.SourceGone) { Log("the recorded window closed"); break; }
                     if (!vThread.IsAlive) { why = "The recording stopped unexpectedly"; break; }
+                    if (RecNative.Now() >= until) { Log("time is up"); break; }
                     if ((DateTime.UtcNow - diskAt).TotalSeconds >= 5)
                     {
                         diskAt = DateTime.UtcNow;
@@ -116,42 +320,45 @@ namespace Bontot
 
                 long length = clock.End(RecNative.Now());
                 video.RequestStop();
-                if (audio != null) audio.RequestStop();
+                audio.RequestStop();
                 vThread.Join(15000);
                 if (aThread != null) aThread.Join(15000);
                 Log("video: " + video.Frames + " frames (" + video.Repeats + " repeated, " + video.Dropped + " dropped), length " + length / 10000 + " ms"
-                    + (audio != null ? "; audio packets " + audio.Packets + ", late samples " + audio.Late : ""));
+                    + "; audio packets " + audio.Packets + ", late samples " + audio.Late);
                 video.Writer.Finish();
                 video.Dispose();
                 video = null;
 
                 string saved = Finish(fragment, finalOut, job.Remux);
-                string note = why ?? (audio != null ? audio.Warning : null);
-                Report(report, "saved " + saved + (note != null ? "\n" + note : ""));
+                string note = why ?? audio.Warning;
+                Report(ctl.Report, "saved " + saved + (note != null ? "\n" + note : ""));
                 Log("saved " + saved);
                 return 0;
             }
-            catch (RecException ex)
-            {
-                Log("failed: " + ex.Message + " (0x" + ex.Hr.ToString("X8") + ")");
-                Report(report, "error " + Plain(ex));
-                return 1;
-            }
-            catch (Exception ex)
-            {
-                Log("failed: " + ex);
-                Report(report, "error The recording failed: " + ex.Message);
-                return 1;
-            }
             finally
             {
-                if (audio != null) audio.RequestStop();
                 if (video != null) { try { video.RequestStop(); if (vThread != null) vThread.Join(3000); video.Dispose(); } catch (Exception) { } }
-                if (mfUp) { try { MF.MFShutdown(); } catch (Exception) { } }
                 RecNative.SetThreadExecutionState(RecNative.EsContinuous);
                 RecNative.timeEndPeriod(1);
                 // a recording that never got going leaves nothing behind
                 try { if (File.Exists(fragment) && new FileInfo(fragment).Length < 1024) File.Delete(fragment); } catch (Exception) { }
+            }
+        }
+
+        /// <summary>Everything is ready (encoder up, devices open): the clock starts on .go, so the video begins
+        /// the moment the countdown ends. False when the dock cancelled instead.</summary>
+        static bool WaitForGo(Ctl ctl, RecCamera camera, RecAudio audio, RecClock clock)
+        {
+            Report(ctl.Report, "armed");
+            var waits = new List<WaitHandle> { ctl.Go, ctl.Stop };
+            if (ctl.Parent != null) waits.Add(ctl.Parent);
+            WaitHandle[] arr = waits.ToArray();
+            while (true)
+            {
+                int w = WaitHandle.WaitAny(arr, 40);
+                Publish(ctl.Channel, camera, audio, clock, null);
+                if (w == WaitHandle.WaitTimeout) continue;
+                return arr[w] == ctl.Go;
             }
         }
 
@@ -186,7 +393,7 @@ namespace Bontot
         static void Remux(string src, string dst)
         {
             IntPtr reader = IntPtr.Zero, writer = IntPtr.Zero, attrs = IntPtr.Zero;
-            var map = new System.Collections.Generic.List<uint>();
+            var map = new List<uint>();
             try
             {
                 Com.Check(MF.MFCreateSourceReaderFromURL(src, IntPtr.Zero, out reader), "Open the recording");
@@ -228,57 +435,82 @@ namespace Bontot
             finally { Com.Release(ref writer); Com.Release(ref reader); Com.Release(ref attrs); }
         }
 
-        // ------------------------------------------------------------------ command line, report, log
+        // ------------------------------------------------------------------ the job, report and log
 
-        static bool Parse(string[] args, out RecJob job, out string control, out string report, out string error)
+        /// <summary>The job from the job file (key=value lines), with command-line pairs on top (tests).</summary>
+        static bool ReadJob(string file, List<string> cli, out RecJob job, out string error)
         {
             job = new RecJob();
-            control = report = error = null;
-            for (int i = 1; i < args.Length; i++)
+            error = null;
+            var pairs = new List<string>();
+            if (!string.IsNullOrEmpty(file))
             {
-                int eq = args[i].IndexOf('=');
-                if (eq <= 0) continue;
-                string k = args[i].Substring(0, eq).ToLowerInvariant(), v = args[i].Substring(eq + 1);
-                int n;
-                switch (k)
+                string[] lines = null;
+                for (int tries = 0; tries < 5 && lines == null; tries++)
                 {
-                    case "out": job.Out = v; break;
-                    case "control": control = v; break;
-                    case "report": report = v; break;
-                    case "window": long h; if (long.TryParse(v, out h)) job.Window = new IntPtr(h); break;
-                    case "point":
-                        {
-                            string[] xy = v.Split(',');
-                            int x, y;
-                            if (xy.Length == 2 && int.TryParse(xy[0], out x) && int.TryParse(xy[1], out y))
-                                job.Monitor = Native.MonitorFromPoint(new POINT { X = x, Y = y }, Native.MONITOR_DEFAULTTOPRIMARY);
-                            break;
-                        }
-                    case "crop":
-                        {
-                            string[] c = v.Split(',');
-                            int x, y, w, hh;
-                            if (c.Length == 4 && int.TryParse(c[0], out x) && int.TryParse(c[1], out y) && int.TryParse(c[2], out w) && int.TryParse(c[3], out hh))
-                            { job.CropX = x; job.CropY = y; job.CropW = w; job.CropH = hh; }
-                            break;
-                        }
-                    case "fps": if (int.TryParse(v, out n)) job.Fps = Math.Max(10, Math.Min(120, n)); break;
-                    case "quality": if (int.TryParse(v, out n)) job.Quality = Math.Max(0, Math.Min(2, n)); break;
-                    case "maxheight": if (int.TryParse(v, out n)) job.MaxHeight = Math.Max(0, n); break;
-                    case "audio": job.SystemAudio = v == "1"; break;
-                    case "mic": job.Mic = v == "1"; break;
-                    case "cursor": job.Cursor = v == "1"; break;
-                    case "hevc": job.Hevc = v == "1"; break;
-                    case "software": job.Software = v == "1"; break;
-                    case "warp": job.Warp = v == "1"; break;
+                    try { lines = File.ReadAllLines(file); }
+                    catch (IOException) { Thread.Sleep(20); }   // the dock may be writing it this very moment
+                    catch (Exception ex) { error = "Couldn't read the recording settings: " + ex.Message; return false; }
                 }
+                if (lines == null) { error = "Couldn't read the recording settings"; return false; }
+                pairs.AddRange(lines);
+            }
+            if (cli != null) pairs.AddRange(cli);
+            foreach (string line in pairs)
+            {
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                Set(job, line.Substring(0, eq).Trim().ToLowerInvariant(), line.Substring(eq + 1));
             }
             if (string.IsNullOrEmpty(job.Out)) { error = "No file name for the recording"; return false; }
-            if (string.IsNullOrEmpty(control)) { error = "No control channel"; return false; }
             if (job.Window == IntPtr.Zero && job.Monitor == IntPtr.Zero)
                 job.Monitor = Native.MonitorFromPoint(new POINT(), Native.MONITOR_DEFAULTTOPRIMARY);
             if (job.Window != IntPtr.Zero && !RecNative.IsWindow(job.Window)) { error = "That window has closed"; return false; }
             return true;
+        }
+
+        static void Set(RecJob job, string k, string v)
+        {
+            int n;
+            switch (k)
+            {
+                case "out": job.Out = v; break;
+                case "window": long h; if (long.TryParse(v, out h)) job.Window = new IntPtr(h); break;
+                case "point":
+                    {
+                        string[] xy = v.Split(',');
+                        int x, y;
+                        if (xy.Length == 2 && int.TryParse(xy[0], out x) && int.TryParse(xy[1], out y))
+                            job.Monitor = Native.MonitorFromPoint(new POINT { X = x, Y = y }, Native.MONITOR_DEFAULTTOPRIMARY);
+                        break;
+                    }
+                case "crop":
+                    {
+                        string[] c = v.Split(',');
+                        int x, y, w, hh;
+                        if (c.Length == 4 && int.TryParse(c[0], out x) && int.TryParse(c[1], out y) && int.TryParse(c[2], out w) && int.TryParse(c[3], out hh))
+                        { job.CropX = x; job.CropY = y; job.CropW = w; job.CropH = hh; }
+                        break;
+                    }
+                case "fps": if (int.TryParse(v, out n)) job.Fps = Math.Max(10, Math.Min(120, n)); break;
+                case "quality": if (int.TryParse(v, out n)) job.Quality = Math.Max(0, Math.Min(2, n)); break;
+                case "maxheight": if (int.TryParse(v, out n)) job.MaxHeight = Math.Max(0, n); break;
+                case "audio": job.SystemAudio = v == "1"; break;
+                case "mic": job.Mic = v == "1"; break;
+                case "micid": job.MicId = v; break;
+                case "tracks": job.Tracks = v == "1"; break;
+                case "cursor": job.Cursor = v == "1"; break;
+                case "hevc": job.Hevc = v == "1"; break;
+                case "software": job.Software = v == "1"; break;
+                case "warp": job.Warp = v == "1"; break;
+                case "nocompose": job.NoCompose = v == "1"; break;
+                case "seconds": if (int.TryParse(v, out n)) job.Seconds = Math.Max(0, n); break;
+                case "camera": job.CameraLink = v; break;
+                case "camheight": if (int.TryParse(v, out n)) job.CameraHeight = n >= 1000 ? 1080 : n >= 700 ? 720 : 480; break;
+                case "syncms": if (int.TryParse(v, out n)) job.SyncMs = Math.Max(-300, Math.Min(500, n)); break;
+                case "camiso": job.CameraIso = v == "1"; break;
+                case "layout": job.LayoutText = v; break;
+            }
         }
 
         static void Report(string file, string line)
@@ -289,7 +521,7 @@ namespace Bontot
 
         static readonly object logGate = new object();
 
-        static void Log(string line)
+        internal static void Log(string line)
         {
             if (logFile == null) return;
             lock (logGate)

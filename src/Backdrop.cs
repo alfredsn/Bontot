@@ -52,6 +52,7 @@ namespace Bontot
         public double CornerDip { get; private set; }
 
         public bool IsCreated { get { return hwnd != IntPtr.Zero; } }
+        public IntPtr Handle { get { return hwnd; } }
 
         /// <summary>Windows "Transparency effects" switch (Settings > Personalization > Colors).</summary>
         public static bool TransparencyOn

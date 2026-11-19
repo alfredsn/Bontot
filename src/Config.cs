@@ -110,7 +110,24 @@ namespace Bontot
         public static bool ShowDesktops = true;
         public static bool ShowRecord = true;    // Screen recording item
         public static bool RecSound = true, RecMic, RecPointer = true;
-        public static int RecFps = 60;  // Desktops item while there are two or more virtual desktops
+        public static int RecFps = 60;
+        // ---- screen recording: camera, sound, quality, layout, behaviour ----
+        public static bool RecCam;               // the camera is in the recording
+        public static string RecCamLink = "";    // which camera (kept while the camera is off)
+        public static int RecCamHeight = 1080;   // camera mode: 720 or 1080
+        public static string RecMicId = "";      // which microphone; empty = the Windows default
+        public static bool RecTracks;            // also system sound and microphone on separate tracks
+        public static int RecQuality = 1;        // 0 standard, 1 high, 2 best
+        public static int RecMaxHeight;          // 0 = as on screen; 2160, 1440, 1080 or 720
+        public static bool RecHevc;              // HEVC instead of H.264 (smaller files, fewer players)
+        public static int RecCountdown = 3;      // seconds before the recording starts (0 = none)
+        public static bool RecHideDock = true;   // the dock stays out of recordings (still visible to you)
+        public static int RecSyncMs;             // extra microphone delay on top of the camera's own
+        public static string RecLayout = "";     // the current layout (see RecLayoutText)
+        public static string[] RecCustom = { "", "", "" };   // saved custom layouts
+        public static int RecAfter;              // after saving: 0 notice, 1 show in folder, 2 play
+        public static string RecFolder = "";     // empty = Videos\Screen Recordings
+        public static string RecPrefix = "Screen Recording";
         public static bool ShowTray = true;     // System tray tile: icons of background apps (the taskbar's notification area)
         public static bool Previews = true;
         public static bool FollowScreens = true; // with several screens: the dock moves to the screen whose edge the pointer rests on     // live window pictures when the pointer rests on a running app
@@ -224,6 +241,8 @@ namespace Bontot
             RevealDelay = 150; JumpItems = 6; WinNumberKeys = true; ShowNativeTaskbar = false; ExplorerMenu = true; Previews = true; FollowScreens = true;
             ShowTerminal = ShowSettings = ShowRecycle = ShowClock = ShowDownloads = ShowQuick = ShowTray = ShowDesktops = ShowRecord = true;
             RecSound = RecPointer = true; RecMic = false; RecFps = 60;
+            RecCam = false; RecCamHeight = 1080; RecTracks = false; RecQuality = 1; RecMaxHeight = 0; RecHevc = false;
+            RecCountdown = 3; RecHideDock = true; RecSyncMs = 0; RecAfter = 0;
             IslandShow = IslandMode.Smart; IslandWhere = IslandPlace.Auto;
             IslandHover = IslandPeek = IslandHidePaused = true;
         }
@@ -260,6 +279,24 @@ namespace Bontot
                         case "recmic": RecMic = IsTrue(v); break;
                         case "recpointer": RecPointer = IsTrue(v); break;
                         case "recfps": RecFps = Num(v) >= 45 ? 60 : 30; break;
+                        case "reccamera": RecCam = IsTrue(v); break;
+                        case "reccameradevice": RecCamLink = v; break;
+                        case "reccameraheight": RecCamHeight = Num(v) >= 1000 ? 1080 : 720; break;
+                        case "recmicdevice": RecMicId = v; break;
+                        case "rectracks": RecTracks = IsTrue(v); break;
+                        case "recquality": RecQuality = (int)Clamp(Num(v), 0, 2); break;
+                        case "recmaxheight": { int n = (int)Num(v); RecMaxHeight = n >= 2160 ? 2160 : n >= 1440 ? 1440 : n >= 1080 ? 1080 : n >= 720 ? 720 : 0; break; }
+                        case "rechevc": RecHevc = IsTrue(v); break;
+                        case "reccountdown": RecCountdown = (int)Clamp(Num(v), 0, 10); break;
+                        case "rechidedock": RecHideDock = IsTrue(v); break;
+                        case "recsyncms": RecSyncMs = (int)Clamp(Num(v), -300, 500); break;
+                        case "reclayout": RecLayout = v; break;
+                        case "reccustom1": RecCustom[0] = v; break;
+                        case "reccustom2": RecCustom[1] = v; break;
+                        case "reccustom3": RecCustom[2] = v; break;
+                        case "recafter": RecAfter = (int)Clamp(Num(v), 0, 2); break;
+                        case "recfolder": RecFolder = v; break;
+                        case "recprefix": if (v.Length > 0 && v.IndexOfAny(Path.GetInvalidFileNameChars()) < 0) RecPrefix = v; break;
                         case "revealdelay": RevealDelay = (int)Clamp(Num(v), 0, 2000); break;
                         case "jumpitems": JumpItems = (int)Clamp(Num(v), 0, 15); break;
                         case "shownativetaskbar": ShowNativeTaskbar = IsTrue(v); break;
@@ -339,6 +376,28 @@ namespace Bontot
             sb.AppendLine("recMic=" + Bool(RecMic));
             sb.AppendLine("recPointer=" + Bool(RecPointer));
             sb.AppendLine("recFps=" + RecFps);
+            sb.AppendLine("# recCamera: the camera in the recording; recCameraDevice: which one; recCameraHeight = 720 or 1080; recMicDevice: empty = default");
+            sb.AppendLine("recCamera=" + Bool(RecCam));
+            sb.AppendLine("recCameraDevice=" + RecCamLink);
+            sb.AppendLine("recCameraHeight=" + RecCamHeight);
+            sb.AppendLine("recMicDevice=" + RecMicId);
+            sb.AppendLine("# recTracks: system sound and microphone also on tracks of their own; recQuality = 0 standard, 1 high, 2 best;");
+            sb.AppendLine("# recMaxHeight = 0 (as on screen), 2160, 1440, 1080 or 720; recHevc = smaller files (HEVC)");
+            sb.AppendLine("recTracks=" + Bool(RecTracks));
+            sb.AppendLine("recQuality=" + RecQuality);
+            sb.AppendLine("recMaxHeight=" + RecMaxHeight);
+            sb.AppendLine("recHevc=" + Bool(RecHevc));
+            sb.AppendLine("# recCountdown: seconds; recHideDock: keep the dock out of recordings; recSyncMs: extra microphone delay (lip sync)");
+            sb.AppendLine("recCountdown=" + RecCountdown);
+            sb.AppendLine("recHideDock=" + Bool(RecHideDock));
+            sb.AppendLine("recSyncMs=" + RecSyncMs);
+            sb.AppendLine("# recLayout: where the screen and camera go (set from the recording bar); recCustom1-3: saved layouts");
+            sb.AppendLine("recLayout=" + RecLayout);
+            for (int i = 0; i < RecCustom.Length; i++) sb.AppendLine("recCustom" + (i + 1) + "=" + RecCustom[i]);
+            sb.AppendLine("# recAfter: after saving 0 = a notice, 1 = show in folder, 2 = play; recFolder: empty = Videos > Screen Recordings");
+            sb.AppendLine("recAfter=" + RecAfter);
+            sb.AppendLine("recFolder=" + RecFolder);
+            sb.AppendLine("recPrefix=" + RecPrefix);
             sb.AppendLine("# trayHidden: tray icons kept out of the System tray panel; trayPins: tray icons shown right in the dock (set from the tray item's menu)");
             sb.AppendLine("trayHidden=" + string.Join("|", TrayHidden));
             sb.AppendLine("trayPins=" + string.Join("|", TrayPins));

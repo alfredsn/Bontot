@@ -484,6 +484,8 @@ namespace Bontot
             sessionNotify = WTSRegisterSessionNotification(hwnd, 0);   // unlock -> re-arm the keyboard hook
             if (!Native.RegisterHotKey(hwnd, 1, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, 0x44))
                 Program.Log("Hotkey Ctrl+Alt+D is already used by another app");
+            if (!Native.RegisterHotKey(hwnd, HkRecord, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT, 0x52))
+                Program.Log("Hotkey Ctrl+Alt+R is already used by another app");
             fgProc = OnForeground;
             fgHook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, fgProc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
             PlaceOnMonitor();
@@ -524,6 +526,12 @@ namespace Bontot
         {
             if (msg == Native.WM_MOUSEACTIVATE) { handled = true; return new IntPtr(Native.MA_NOACTIVATE); }
             if (msg == Native.WM_HOTKEY && w.ToInt64() == 1) { handled = true; ToggleKeyboard(); }
+            else if (msg == Native.WM_HOTKEY && w.ToInt64() >= HkRecord && w.ToInt64() < HkPreset + RecPresets.Count)
+            {
+                handled = true;
+                int id = (int)w.ToInt64();
+                Dispatcher.BeginInvoke(new Action(delegate { try { RecHotkey(id); } catch (Exception ex) { Program.Log(ex); } }));
+            }
             else if (msg == WM_DROPFILES) { handled = true; OnDropFiles(w); }
             else if (msg == Native.WM_DISPLAYCHANGE) Dispatcher.BeginInvoke(new Action(PlaceOnMonitor), DispatcherPriority.Background);
             else if (msg == WM_SETTINGCHANGE || msg == WM_DWMCOMPOSITIONCHANGED)
@@ -1122,7 +1130,7 @@ namespace Bontot
             refreshTimer.Stop();
             launchTimer.Stop();
             if (fgHook != IntPtr.Zero) { Native.UnhookWinEvent(fgHook); fgHook = IntPtr.Zero; }
-            if (hwnd != IntPtr.Zero) Native.UnregisterHotKey(hwnd, 1);
+            if (hwnd != IntPtr.Zero) { Native.UnregisterHotKey(hwnd, 1); Native.UnregisterHotKey(hwnd, HkRecord); RecKeys(false); }
             TaskbarCtl.Show();
         }
 

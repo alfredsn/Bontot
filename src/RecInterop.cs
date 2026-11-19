@@ -43,7 +43,7 @@ namespace Bontot
         }
     }
 
-    internal static unsafe class Com
+    internal static unsafe partial class Com
     {
         public const int S_OK = 0, E_ACCESSDENIED = unchecked((int)0x80070005), E_NOINTERFACE = unchecked((int)0x80004002);
 
@@ -150,7 +150,7 @@ namespace Bontot
 
     [StructLayout(LayoutKind.Sequential)] internal struct D3D11_VIDEO_COLOR { public float A, B, C, D; }
 
-    internal static unsafe class D3D
+    internal static unsafe partial class D3D
     {
         public const int DriverHardware = 1, DriverWarp = 5;
         public const uint CreateBgraSupport = 0x20, CreateVideoSupport = 0x800, SdkVersion = 7;
@@ -260,7 +260,7 @@ namespace Bontot
         public uint NumOutstandingSinkSampleRequests, AverageSampleRateReceived, AverageSampleRateEncoded, AverageSampleRateProcessed;
     }
 
-    internal static unsafe class MF
+    internal static unsafe partial class MF
     {
         public const uint Version = 0x00020070;
         public const int SampleAllocatorEmpty = unchecked((int)0xC00D4A3E);

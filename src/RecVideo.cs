@@ -21,10 +21,20 @@ namespace Bontot
         public int MaxHeight;                    // 0 = the size on screen; else scaled down to at most this height
         public int Quality = 1;                  // 0 standard, 1 high, 2 best
         public int Bitrate;                      // bits per second; 0 = from Quality
-        public bool Hevc, SystemAudio = true, Mic, Cursor = true, Armed, Border;
+        public bool Hevc, SystemAudio = true, Mic, Cursor = true, Border;
         public bool Fragmented = true, Remux = true;
         public bool Warp, Software;              // tests: no GPU, no hardware encoder
         public int Seconds;                      // tests: stop by itself after this long
+        public string MicId;                     // a chosen microphone (endpoint id); empty = the default one
+        public bool Tracks;                      // also system sound and microphone on tracks of their own
+        public string CameraLink;                // the camera (symbolic link); empty = no camera
+        public int CameraHeight = 1080;          // the camera mode asked for
+        public int SyncMs;                       // added to the camera's own delay when lining up the microphone
+        public bool CameraIso;                   // also save the camera on its own, as a second file
+        public bool NoCompose;                   // tests: the plain screen path, no layers
+        public string LayoutText;                // the layout to start with (the dock updates it live)
+
+        public RecJob Clone() { return (RecJob)MemberwiseClone(); }
     }
 
     /// <summary>The recording's clock. Media time 0 is the moment the recording starts; time spent paused is cut out.
@@ -96,10 +106,13 @@ namespace Bontot
 
         readonly object gate = new object();
         IntPtr writer;
-        uint video, audio;
+        uint video;
+        uint[] audio = new uint[0];
         bool finished;
 
         public bool HasAudio { get; private set; }
+        /// <summary>Sound tracks in the file: 1 (the mix) or 3 (mix, system sound, microphone).</summary>
+        public int AudioTracks { get { return audio.Length; } }
         public bool Hardware { get; private set; }
         public string Encoder { get; private set; }
         public int Bitrate { get; private set; }
@@ -190,8 +203,11 @@ namespace Bontot
                 }
                 Com.Check(MF.SetInputType(writer, video, vIn, enc), "Configure the video encoder");
 
-                if (withAudio)
+                int tracks = withAudio ? (job.Tracks ? 3 : 1) : 0;
+                audio = new uint[tracks];
+                for (int t = 0; t < tracks; t++)
                 {
+                    Com.Release(ref aOut); Com.Release(ref aIn);
                     Com.Check(MF.MFCreateMediaType(out aOut), "MFCreateMediaType");
                     MF.Set(aOut, MF.MajorType, MF.TypeAudio);
                     MF.Set(aOut, MF.Subtype, MF.Aac);
@@ -201,7 +217,7 @@ namespace Bontot
                     MF.Set(aOut, MF.AudioBytesPerSecond, 24000);         // 192 kbit/s
                     MF.Set(aOut, MF.AacPayloadType, 0);
                     MF.Set(aOut, MF.AacProfileLevel, 0x29);
-                    Com.Check(MF.AddStream(writer, aOut, out audio), "Add the sound stream");
+                    Com.Check(MF.AddStream(writer, aOut, out audio[t]), "Add the sound stream");
                     Com.Check(MF.MFCreateMediaType(out aIn), "MFCreateMediaType");
                     MF.Set(aIn, MF.MajorType, MF.TypeAudio);
                     MF.Set(aIn, MF.Subtype, MF.Pcm);
@@ -211,7 +227,7 @@ namespace Bontot
                     MF.Set(aIn, MF.AudioBlockAlign, AudioChannels * 2);
                     MF.Set(aIn, MF.AudioBytesPerSecond, AudioRate * AudioChannels * 2);
                     MF.Set(aIn, MF.AllSamplesIndependent, 1);
-                    Com.Check(MF.SetInputType(writer, audio, aIn, IntPtr.Zero), "Configure the sound encoder");
+                    Com.Check(MF.SetInputType(writer, audio[t], aIn, IntPtr.Zero), "Configure the sound encoder");
                     HasAudio = true;
                 }
                 Com.Check(MF.BeginWriting(writer), "Start the encoder");
@@ -269,7 +285,10 @@ namespace Bontot
         }
 
         public int WriteVideo(IntPtr sample) { lock (gate) return finished || writer == IntPtr.Zero ? 0 : MF.WriteSample(writer, video, sample); }
-        public int WriteAudio(IntPtr sample) { lock (gate) return finished || writer == IntPtr.Zero || !HasAudio ? 0 : MF.WriteSample(writer, audio, sample); }
+        public int WriteAudio(int track, IntPtr sample)
+        {
+            lock (gate) return finished || writer == IntPtr.Zero || track < 0 || track >= audio.Length ? 0 : MF.WriteSample(writer, audio[track], sample);
+        }
 
         /// <summary>Flushes the encoders and completes the file. Can take a moment.</summary>
         public void Finish()
@@ -306,7 +325,7 @@ namespace Bontot
         readonly AutoResetEvent wake = new AutoResetEvent(false);
 
         IntPtr device, context, videoDevice, videoContext, manager;
-        IntPtr enumerator, processor, stage, stageView, black, allocator;
+        IntPtr enumerator, processor, stage, inView, black, allocator;
         readonly Dictionary<long, IntPtr> outViews = new Dictionary<long, IntPtr>();
         uint resetToken;
         bool warp;
@@ -325,7 +344,16 @@ namespace Bontot
         long lastLoop;
         volatile bool stop, sourceGone;
 
+        RecCompose comp;                         // the layers (screen, camera); null = the plain screen path
+        public volatile RecCamera Camera;        // set and swapped by the engine; may be null
+        public RecChannel Channel;               // the layout comes from here, live
+        readonly RecMotion motion = new RecMotion();
+        RecLayout target;
+        int layoutSeen;
+        long camUploaded, animSlot = -1;
+
         public RecWriter Writer { get; private set; }
+        public bool Layers { get { return comp != null; } }
         public int Width { get { return outW; } }
         public int Height { get { return outH; } }
         public bool GpuConvert { get { return processor != IntPtr.Zero; } }
@@ -348,19 +376,31 @@ namespace Bontot
             CreateDevice();
             StartCapture();
             ChooseSizes();
-            bool gpu = !job.Warp && BuildProcessor();
-            if (!gpu)
+            if (!job.NoCompose) comp = RecCompose.TryCreate(device, context, outW, outH, log);
+            bool gpu;
+            if (comp != null)
             {
-                log("video processor not available: frames are converted by the encoder pipeline, no scaling");
-                // without a scaler the video keeps the source size
-                outW = Even(Math.Max(MinW, srcRect.Right - srcRect.Left));
-                outH = Even(Math.Max(MinH, srcRect.Bottom - srcRect.Top));
+                comp.SetScreen(stage);
+                gpu = !job.Warp && BuildProcessor(comp.Canvas, outW, outH);
+                if (!gpu) log("video processor not available: the canvas goes to the encoder pipeline as RGB");
             }
+            else
+            {
+                gpu = !job.Warp && BuildProcessor(stage, stageW, stageH);
+                if (!gpu)
+                {
+                    log("video processor not available: frames are converted by the encoder pipeline, no scaling");
+                    // without a scaler the video keeps the source size
+                    outW = Even(Math.Max(MinW, srcRect.Right - srcRect.Left));
+                    outH = Even(Math.Max(MinH, srcRect.Bottom - srcRect.Top));
+                }
+            }
+            target = StartLayout();
             Writer = RecWriter.Open(job, job.Out, manager, outW, outH, gpu, withAudio, log);
             CreateAllocator(gpu);
             if (gpu) ConfigureProcessor(); else CreateBlack();
             log("video " + outW + "x" + outH + " @" + job.Fps + " fps, " + (Writer.Bitrate / 1000) + " kbit/s, encoder: " + Writer.Encoder
-                + (Writer.Hardware ? " (hardware)" : " (software)") + ", convert: " + (gpu ? "GPU" : "pipeline") + (warp ? ", WARP device" : ""));
+                + (Writer.Hardware ? " (hardware)" : " (software)") + ", convert: " + (gpu ? "GPU" : "pipeline") + (comp != null ? ", layers: GPU" : ", layers: off") + (warp ? ", WARP device" : ""));
         }
 
         void CreateDevice()
@@ -495,7 +535,7 @@ namespace Bontot
 
         void CreateStage(int w, int h)
         {
-            Com.Release(ref stageView);
+            if (comp == null) Com.Release(ref inView);   // with layers the converter reads the canvas, not the stage
             Com.Release(ref stage);
             var d = new D3D11_TEXTURE2D_DESC();
             d.Width = (uint)w; d.Height = (uint)h; d.MipLevels = 1; d.ArraySize = 1; d.Format = D3D.FormatBgra8;
@@ -505,30 +545,46 @@ namespace Bontot
             stageValid = false;
         }
 
-        /// <summary>The GPU's video processor for BGRA in, NV12 out. False when this GPU or driver has none.</summary>
-        bool BuildProcessor()
+        /// <summary>The GPU's video processor for BGRA in (the canvas, or the stage without layers), NV12 out.
+        /// False when this GPU or driver has none.</summary>
+        bool BuildProcessor(IntPtr input, int inW, int inH)
         {
-            Com.Release(ref stageView);
+            Com.Release(ref inView);
             Com.Release(ref processor);
             Com.Release(ref enumerator);
             if (videoDevice == IntPtr.Zero || videoContext == IntPtr.Zero) return false;
             var cd = new D3D11_VIDEO_PROCESSOR_CONTENT_DESC();
             cd.InputFrameFormat = 0;   // progressive
             cd.InputFrameRate.Numerator = (uint)job.Fps; cd.InputFrameRate.Denominator = 1;
-            cd.InputWidth = (uint)stageW; cd.InputHeight = (uint)stageH;
+            cd.InputWidth = (uint)inW; cd.InputHeight = (uint)inH;
             cd.OutputFrameRate = cd.InputFrameRate;
             cd.OutputWidth = (uint)outW; cd.OutputHeight = (uint)outH;
             cd.Usage = 1;              // optimal speed
             if (D3D.CreateEnumerator(videoDevice, ref cd, out enumerator) < 0) return false;
             if ((D3D.FormatSupport(enumerator, D3D.FormatBgra8) & 1) == 0 || (D3D.FormatSupport(enumerator, D3D.FormatNv12) & 2) == 0) return false;
             if (D3D.CreateProcessor(videoDevice, enumerator, out processor) < 0) return false;
-            if (D3D.CreateInputView(videoDevice, stage, enumerator, out stageView) < 0) { Com.Release(ref processor); return false; }
+            if (D3D.CreateInputView(videoDevice, input, enumerator, out inView) < 0) { Com.Release(ref processor); return false; }
             return true;
         }
 
         /// <summary>Source and destination rectangles and colour spaces; again after the source changed size.</summary>
         void ConfigureProcessor()
         {
+            if (comp != null)
+            {
+                // the canvas is already the video: a straight colour conversion
+                RECT all;
+                all.Left = 0; all.Top = 0; all.Right = outW; all.Bottom = outH;
+                D3D.VpStreamFormat(videoContext, processor, 0);
+                D3D.VpStreamRate(videoContext, processor);
+                D3D.VpAutoProcessing(videoContext, processor, false);
+                D3D.VpSourceRect(videoContext, processor, all);
+                D3D.VpDestRect(videoContext, processor, all);
+                D3D.VpOutputRect(videoContext, processor, all);
+                D3D.VpStreamColorSpace(videoContext, processor, 0);
+                D3D.VpOutputColorSpace(videoContext, processor, 0x14);
+                return;
+            }
             RECT src = srcRect;
             if (job.CropW <= 0) { src.Left = 0; src.Top = 0; src.Right = contentW; src.Bottom = contentH; }
             src.Right = Math.Min(src.Right, stageW); src.Bottom = Math.Min(src.Bottom, stageH);
@@ -724,9 +780,10 @@ namespace Bontot
             pool.Recreate(winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, size);
             bool gpu = processor != IntPtr.Zero;
             CreateStage(contentW, contentH);
-            if (gpu)
+            if (comp != null) comp.SetScreen(stage);
+            else if (gpu)
             {
-                if (!BuildProcessor()) throw new RecException(-1, "The graphics driver refused the new picture size");
+                if (!BuildProcessor(stage, stageW, stageH)) throw new RecException(-1, "The graphics driver refused the new picture size");
                 ConfigureProcessor();
             }
         }
@@ -771,8 +828,11 @@ namespace Bontot
                 if (dxgi == IntPtr.Zero) throw new RecException(Com.E_NOINTERFACE, "Frame buffer is not a texture");
                 Com.Check(MF.Resource(dxgi, D3D.IidTexture2D, out tex), "Frame texture");
                 uint sub = MF.Subresource(dxgi);
+                if (comp != null) Compose(slot);
                 if (processor != IntPtr.Zero)
-                    Com.Check(D3D.VpBlt(videoContext, processor, OutView(tex, sub), stageView), "Convert the frame");
+                    Com.Check(D3D.VpBlt(videoContext, processor, OutView(tex, sub), inView), "Convert the frame");
+                else if (comp != null)
+                    D3D.CopyRegion(context, tex, sub, comp.Canvas, 0, (uint)outW, (uint)outH);
                 else
                 {
                     int sw = Math.Min(srcRect.Right, stageW) - srcRect.Left, sh = Math.Min(srcRect.Bottom, stageH) - srcRect.Top;
@@ -796,6 +856,74 @@ namespace Bontot
                 Com.Release(ref b2d); Com.Release(ref tex); Com.Release(ref dxgi); Com.Release(ref buffer); Com.Release(ref sample);
             }
         }
+
+        // ------------------------------------------------------------------ layers
+
+        /// <summary>The layout before the dock has said anything: the one on the command line, else the screen
+        /// alone (with the camera as a bubble when there is one).</summary>
+        RecLayout StartLayout()
+        {
+            float aspect = (float)outW / outH;
+            RecLayout l;
+            if (!RecLayoutText.TryRead(job.LayoutText, out l))
+                l = RecPresets.Make(string.IsNullOrEmpty(job.CameraLink) ? RecPresets.Screen : RecPresets.Bubble, aspect, true, RecBorder.Subtle, true, 0xFF5CC8FF, RecPresets.DefaultBackground);
+            return RecLayoutText.Adapt(l, aspect);
+        }
+
+        /// <summary>The layout the video shows right now (it may still be moving towards the target).</summary>
+        public RecLayout Shown { get { return motion.Current; } }
+
+        /// <summary>Draws the frame for <paramref name="slot"/>: the layout moves one frame towards its target, the
+        /// newest camera picture goes up to the GPU, and the shader puts it all together.</summary>
+        void Compose(long slot)
+        {
+            RecLayout l;
+            if (Channel != null && Channel.ReadLayout(ref layoutSeen, out l)) target = RecLayoutText.Adapt(l, (float)outW / outH);
+
+            float alive = 0;
+            RecCamera cam = Camera;
+            if (cam != null)
+            {
+                long seq = cam.Seq;
+                if (seq != 0 && seq != camUploaded)
+                {
+                    RecCompose c = comp;
+                    camUploaded = cam.Use(delegate(IntPtr data, int cw, int ch, int pitch) { c.UploadCamera(data, cw, ch, pitch); });
+                }
+                // a camera that stopped sending (unplugged, taken away) fades out instead of freezing
+                if (seq != 0 && cam.State == RecCamState.Live && RecNative.Now() - cam.LastAt < 12000000) alive = 1;
+            }
+            motion.SetTarget(target, alive);
+            if (animSlot >= 0 && slot > animSlot) motion.Step((slot - animSlot) / (double)job.Fps, target.Fast != 0 ? 0.14 : 0.45);
+            animSlot = slot;
+            RecLayout cur = motion.Current;
+
+            // the screen: the recorded part of the stage, fitted into its box
+            RECT src = srcRect;
+            if (job.CropW <= 0) { src.Left = 0; src.Top = 0; src.Right = contentW; src.Bottom = contentH; }
+            src.Right = Math.Min(src.Right, stageW); src.Bottom = Math.Min(src.Bottom, stageH);
+            double sw = Math.Max(1, src.Right - src.Left), sh = Math.Max(1, src.Bottom - src.Top);
+            var scr = new RecCompose.Layer();
+            scr.Place = RecGeometry.Screen(cur.Screen, outW, outH, sw, sh, job.Window != IntPtr.Zero);
+            scr.Place.U0 = (src.Left + scr.Place.U0 * sw) / stageW; scr.Place.U1 = (src.Left + scr.Place.U1 * sw) / stageW;
+            scr.Place.V0 = (src.Top + scr.Place.V0 * sh) / stageH; scr.Place.V1 = (src.Top + scr.Place.V1 * sh) / stageH;
+            scr.SrcW = stageW; scr.SrcH = stageH;
+            scr.Border = cur.Screen.Border * outH; scr.BorderColor = cur.Screen.BorderColor;
+            scr.Shadow = cur.Screen.Shadow; scr.Opacity = stageValid ? cur.Screen.Opacity : 0;
+
+            var cl = new RecCompose.Layer();
+            if (comp.HasCamera)
+            {
+                cl.Place = RecGeometry.Camera(cur.Camera, outW, outH, comp.CameraWidth, comp.CameraHeight);
+                cl.SrcW = comp.CameraWidth; cl.SrcH = comp.CameraHeight;
+                cl.Border = cur.Camera.Border * outH; cl.BorderColor = cur.Camera.BorderColor;
+                cl.Shadow = cur.Camera.Shadow;
+                cl.Opacity = cur.Camera.Opacity * Math.Max(0, Math.Min(1, motion.CameraAlive));
+                cl.Mirror = cur.Camera.Mirror != 0;
+            }
+            comp.Render(cur.Background, scr, cl, true);
+        }
+
 
         void CopyFrom(IntPtr dst, uint dstSub, int x, int y, int w, int h)
         {
@@ -827,7 +955,8 @@ namespace Bontot
             if (allocator != IntPtr.Zero) { try { MF.AllocatorUninit(allocator); } catch (Exception) { } }
             Com.Release(ref allocator);
             if (Writer != null) { Writer.Dispose(); Writer = null; }
-            Com.Release(ref stageView); Com.Release(ref stage); Com.Release(ref black);
+            if (comp != null) { comp.Dispose(); comp = null; }
+            Com.Release(ref inView); Com.Release(ref stage); Com.Release(ref black);
             Com.Release(ref processor); Com.Release(ref enumerator);
             Com.Release(ref videoContext); Com.Release(ref videoDevice);
             Com.Release(ref manager);

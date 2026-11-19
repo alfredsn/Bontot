@@ -1,40 +1,70 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
-using System.Threading;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace Bontot
 {
-    /// <summary>Screen recording from the dock, like macOS's Shift-Cmd-5: the whole screen, one window or a part
-    /// of the screen, with the computer's sound and, if wanted, the microphone. The work happens in a separate
-    /// recorder process (Bontot.exe --record, see RecEngine); the dock tells it to pause, resume or stop through
-    /// named events and reads the outcome from a small report file. While recording, the item shows the time
-    /// and a click stops and saves; the video goes to Videos\Screen Recordings.</summary>
+    /// <summary>
+    /// Screen recording from the dock. A click on the item opens the recording bar: choose the screen, a window
+    /// or a part of it, the camera, the microphone and the computer's sound, and where the camera goes. The
+    /// camera shows on the screen exactly where it lands in the video; drag it, resize it, scroll to zoom in.
+    /// The recorder runs as its own process (Bontot.exe --record, see RecEngine), already warm while the bar
+    /// is open, so the recording starts on the dot. While recording, a small pill at the top shows the time with
+    /// pause and stop, and the item shows the time too. None of these controls are ever in the video.
+    /// Videos go to Videos\Screen Recordings (or the folder chosen in the settings).
+    /// </summary>
     internal partial class DockWindow
     {
         Tile recTile;
         TextBlock recTime;
-        Process recProc;
-        string recOut, recReport, recLast;
-        EventWaitHandle recStop, recPause, recResume;
-        DateTime recStarted, recPausedAt;
-        TimeSpan recPausedFor;
-        bool recPaused, recStopping, recDiscard;
-        DispatcherTimer recTimer;
+        string recLast;
 
-        bool Recording { get { return recProc != null; } }
+        RecSession rec;                 // the recorder process while the bar is open or a recording runs
+        RecBar recBar;
+        RecPill recPill;
+        RecBubble recBubble;
+        RecGuides recGuides;
+        RecCountdown recCount;
+        bool recArmed;                  // the record button was pressed: counting down, recording or saving
+        bool recAutoStart;              // quick start from the menu: record as soon as the recorder is ready
+        bool recReopen;                 // the countdown was cancelled: back to the bar afterwards
+        bool recDockHidden;
+        int recMode;                    // 0 the screen, 1 a window, 2 a part of the screen
+        IntPtr recWin;
+        Int32Rect recCrop;
+        RECT recScreen;                 // the monitor being recorded (physical pixels)
+        RECT recAreaSeen;
+        RecLayout recLayout;            // the layout as the user set it (with the camera even when it's off)
+        List<CamDevice> recCams = new List<CamDevice>(), recMics = new List<CamDevice>();
+        int recCamSeen = -1;
+
+        const int HkRecord = 20, HkPause = 21, HkCamera = 22, HkPreset = 23;   // HkPreset .. HkPreset + 4
+
+        /// <summary>True from the record button until the video is saved.</summary>
+        bool Recording { get { return rec != null && recArmed; } }
+        bool RecStopping { get { return rec != null && rec.State == RecSession.Phase.Stopping; } }
 
         static string RecordingsFolder
         {
-            get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Screen Recordings"); }
+            get
+            {
+                if (!string.IsNullOrEmpty(Config.RecFolder)) return Config.RecFolder;
+                return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Screen Recordings");
+            }
         }
+
+        // ================================================================== the dock item
 
         Tile RecordTile()
         {
@@ -56,8 +86,8 @@ namespace Bontot
                 };
                 ((Grid)t.Root).Children.Add(pill);
             }
-            ShowRecordState();
             recTile = t;
+            ShowRecordState();
             return t;
         }
 
@@ -66,8 +96,9 @@ namespace Bontot
             if (recTime == null) return;
             var t = recTime.Tag as Tile;
             var pill = recTime.Parent as Border;
-            if (pill != null) pill.Visibility = Recording ? Visibility.Visible : Visibility.Collapsed;
-            recTime.Text = recStopping ? "…" : Elapsed();
+            bool on = Recording && rec.State >= RecSession.Phase.Recording;
+            if (pill != null) pill.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            recTime.Text = RecStopping ? "…" : Elapsed();
             if (t != null && t.Full != Recording)
             {
                 t.Full = Recording;   // the glyph's second look: a stop square
@@ -75,81 +106,76 @@ namespace Bontot
             }
         }
 
+        static string Clock(TimeSpan d)
+        {
+            if (d < TimeSpan.Zero) d = TimeSpan.Zero;
+            return d.TotalHours >= 1 ? ((int)d.TotalHours) + ":" + d.Minutes.ToString("00") + ":" + d.Seconds.ToString("00") : ((int)d.TotalMinutes) + ":" + d.Seconds.ToString("00");
+        }
+
         string Elapsed()
         {
             if (!Recording) return "";
-            TimeSpan d = (recPaused ? recPausedAt : DateTime.UtcNow) - recStarted - recPausedFor;
-            if (d < TimeSpan.Zero) d = TimeSpan.Zero;
-            string s = d.TotalHours >= 1 ? ((int)d.TotalHours) + ":" + d.Minutes.ToString("00") + ":" + d.Seconds.ToString("00") : ((int)d.TotalMinutes) + ":" + d.Seconds.ToString("00");
-            return recPaused ? "❚❚ " + s : s;
+            string s = Clock(rec.Elapsed);
+            return rec.Paused ? "❚❚ " + s : s;
         }
 
         string RecordTip()
         {
-            if (!Recording) return "Record the screen, a window or a part of it · click to choose";
-            if (recStopping) return "Saving the video…";
-            return (recPaused ? "Paused at " : "Recording · ") + Elapsed().Replace("❚❚ ", "") + " · click to stop and save";
+            if (!Recording) return rec != null ? "The recording bar is open" : "Record the screen, a window or a part of it · with your camera if you like";
+            if (RecStopping) return "Saving the video…";
+            if (rec.State < RecSession.Phase.Recording) return "Starting…";
+            return (rec.Paused ? "Paused at " : "Recording · ") + Clock(rec.Elapsed) + " · click to stop and save";
         }
 
         void RecordClick(Tile t)
         {
-            if (Recording) { StopRecording(false); return; }
-            ShowMenu(t);
+            if (Recording) { RecStop(false); return; }
+            OpenRecBar();
         }
 
+        int RecIndex() { return recTile != null ? tiles.IndexOf(recTile) : -1; }
+
+        /// <summary>The quick menu (right-click): start right away, or change the basics.</summary>
         void RecordMenu(ContextMenu m, Tile t)
         {
             if (Recording)
             {
-                Item(m, "Stop and save", "Click", recStopping ? null : (Action)delegate { StopRecording(false); });
-                Item(m, recPaused ? "Resume" : "Pause", null, recStopping ? null : (Action)PauseRecording);
-                Item(m, "Stop and delete", null, recStopping ? null : (Action)delegate { StopRecording(true); });
+                Item(m, "Stop and save", "Ctrl+Alt+R", RecStopping ? null : (Action)delegate { RecStop(false); });
+                Item(m, rec.Paused ? "Resume" : "Pause", "Ctrl+Alt+P", RecStopping ? null : (Action)RecPause);
+                Item(m, "Stop and delete", null, RecStopping ? null : (Action)delegate { RecStop(true); });
                 return;
             }
-            Item(m, "Record entire screen", null, delegate { StartRecordingSoon(IntPtr.Zero, null); });
-            var wins = new MenuItem { Header = "Record a window" };
-            var seen = new HashSet<IntPtr>();
-            foreach (var x in tiles)
-                foreach (var w in x.Windows)
-                {
-                    if (!seen.Add(w.Hwnd) || !Native.IsWindowVisible(w.Hwnd)) continue;
-                    IntPtr h = w.Hwnd;
-                    var mi = Item(m, wins, Shorten(x.Name + " — " + w.Title, 60), Native.IsIconic(h) ? "minimized" : null, delegate { StartRecordingSoon(h, null); });
-                    if (x.Icon != null && x.Icon.Source != null) mi.Icon = new Image { Source = x.Icon.Source, Width = 16, Height = 16 };
-                }
-            if (wins.Items.Count == 0) wins.IsEnabled = false;
-            m.Items.Add(wins);
-            Item(m, "Record part of the screen…", null, PickRegion);
+            Item(m, "Open the recording bar", "Ctrl+Alt+R", OpenRecBar);
             m.Items.Add(new Separator());
-            var sound = Item(m, "Record computer sound", null, delegate { Config.RecSound = !Config.RecSound; Config.SaveSettings(); });
-            sound.IsChecked = Config.RecSound;
-            var mic = Item(m, "Record microphone", null, delegate { Config.RecMic = !Config.RecMic; Config.SaveSettings(); });
-            mic.IsChecked = Config.RecMic;
-            var ptr = Item(m, "Show the pointer", null, delegate { Config.RecPointer = !Config.RecPointer; Config.SaveSettings(); });
-            ptr.IsChecked = Config.RecPointer;
-            var rate = new MenuItem { Header = "Frame rate" };
-            foreach (int fps in new[] { 30, 60 })
+            Item(m, "Record entire screen", null, rec != null ? null : (Action)delegate { RecQuick(0, IntPtr.Zero); });
+            var wins = new MenuItem { Header = "Record a window" };
+            foreach (var w in RecWindowsList())
             {
-                int f = fps;
-                var mi = Item(m, rate, fps + " fps" + (fps == 30 ? " (smaller files)" : " (smoother)"), null, delegate { Config.RecFps = f; Config.SaveSettings(); });
-                mi.IsChecked = Config.RecFps == fps;
+                IntPtr h = w.Item1;
+                var mi = Item(m, wins, Shorten(w.Item2, 60), Native.IsIconic(h) ? "minimized" : null, rec != null ? null : (Action)delegate { RecQuick(1, h); });
+                if (w.Item3 != null) mi.Icon = new Image { Source = w.Item3, Width = 16, Height = 16 };
             }
-            m.Items.Add(rate);
+            if (wins.Items.Count == 0 || rec != null) wins.IsEnabled = false;
+            m.Items.Add(wins);
+            Item(m, "Record part of the screen…", null, rec != null ? null : (Action)delegate { RecQuick(2, IntPtr.Zero); });
+            m.Items.Add(new Separator());
+            Check(Item(m, "Camera", "Ctrl+Alt+C", delegate { Config.RecCam = !Config.RecCam; Config.SaveSettings(); }), Config.RecCam);
+            Check(Item(m, "Record computer sound", null, delegate { Config.RecSound = !Config.RecSound; Config.SaveSettings(); }), Config.RecSound);
+            Check(Item(m, "Record microphone", null, delegate { Config.RecMic = !Config.RecMic; Config.SaveSettings(); }), Config.RecMic);
+            Check(Item(m, "Show the pointer", null, delegate { Config.RecPointer = !Config.RecPointer; Config.SaveSettings(); }), Config.RecPointer);
             m.Items.Add(new Separator());
             if (recLast != null && File.Exists(recLast))
             {
                 string last = recLast;
                 Item(m, "Play last recording", null, delegate { Open(last, null, null, null, null, System.IO.Path.GetFileName(last)); });
-                Item(m, "Show last recording in folder", null, delegate
-                {
-                    Open(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "/select,\"" + last + "\"", null, null, null, "File Explorer");
-                });
+                Item(m, "Show last recording in folder", null, delegate { RecReveal(last); });
             }
             Item(m, "Open Screen Recordings folder", null, delegate
             {
                 try { Directory.CreateDirectory(RecordingsFolder); } catch (Exception) { }
                 ShellOpen(RecordingsFolder, null);
             });
+            Item(m, "Recording settings…", null, delegate { OpenSettings("record"); });
             m.Items.Add(new Separator());
             Item(m, "Remove from dock", null, delegate
             {
@@ -160,107 +186,313 @@ namespace Bontot
             });
         }
 
-        /// <summary>After the menu has faded, so it is not in the first frame.</summary>
-        void StartRecordingSoon(IntPtr window, Int32Rect? crop)
+        static MenuItem Check(MenuItem mi, bool on) { mi.IsChecked = on; return mi; }
+
+        /// <summary>Visible top-level windows of the apps in the dock: handle, "App — Title", icon.</summary>
+        List<Tuple<IntPtr, string, ImageSource>> RecWindowsList()
         {
-            var t = new DispatcherTimer(DispatcherPriority.Normal, Dispatcher) { Interval = TimeSpan.FromMilliseconds(350) };
-            t.Tick += delegate { t.Stop(); StartRecording(window, crop); };
-            t.Start();
+            var list = new List<Tuple<IntPtr, string, ImageSource>>();
+            var seen = new HashSet<IntPtr>();
+            foreach (var x in tiles)
+                foreach (var w in x.Windows)
+                {
+                    if (!seen.Add(w.Hwnd) || !Native.IsWindowVisible(w.Hwnd)) continue;
+                    list.Add(Tuple.Create(w.Hwnd, x.Name + " — " + w.Title, x.Icon != null ? x.Icon.Source : null));
+                }
+            return list;
         }
 
-        void StartRecording(IntPtr window, Int32Rect? crop)
+        // ================================================================== the session
+
+        /// <summary>Opens the recording bar (and starts the recorder warm in the background).</summary>
+        void OpenRecBar()
         {
-            if (Recording) return;
+            if (rec != null)
+            {
+                if (Recording) return;
+                if (recBar != null) { recBar.Activate(); return; }
+            }
+            if (!RecBegin(0, IntPtr.Zero)) return;
+            recBar = new RecBar();
+            recBar.Anchor = BarAnchor;
+            recBar.RecordClicked = RecStart;
+            recBar.CloseClicked = RecClose;
+            recBar.NoticeClicked = delegate { if (rec != null && rec.Status.CamState == RecCamState.Denied) ShellOpen("ms-settings:privacy-webcam", null); };
+            recBar.Screen.Click = delegate { RecSetTarget(0, IntPtr.Zero); };
+            recBar.Window.Click = delegate { WindowMenu(recBar.Window); };
+            recBar.Area.Click = PickRegion;
+            recBar.Camera.Click = delegate { CameraMenu(recBar.Camera); };
+            recBar.Mic.Click = delegate { MicMenu(recBar.Mic); };
+            recBar.Sound.Click = delegate { Config.RecSound = !Config.RecSound; Config.SaveSettings(); RecConfigure(); };
+            recBar.Layout.Click = delegate { LayoutMenu(recBar.Layout, false); };
+            recBar.More.Click = delegate { MoreMenu(recBar.More); };
+            recBar.Closed += delegate { recBar = null; };
+            RecBarSync();
+            recBar.Appear();
+        }
+
+        /// <summary>Quick start from the menu: no bar, the recording starts once the recorder is ready.</summary>
+        void RecQuick(int mode, IntPtr window)
+        {
+            if (rec != null) return;
+            if (mode == 2)
+            {
+                // choose the part first; the recorder starts after
+                var picker = new RegionPicker(mon, dpi);
+                RECT m = mon;
+                picker.Done += delegate(Int32Rect? r)
+                {
+                    if (!r.HasValue) return;
+                    if (!RecBegin(0, IntPtr.Zero)) return;
+                    recScreen = m;
+                    recMode = 2; recCrop = r.Value;
+                    RecTargetChanged();
+                    recAutoStart = true;
+                };
+                picker.Show();
+                picker.Activate();
+                return;
+            }
+            if (!RecBegin(mode, window)) return;
+            recAutoStart = true;
+        }
+
+        bool RecBegin(int mode, IntPtr window)
+        {
             try
             {
-                if (window != IntPtr.Zero && !Native.IsWindow(window)) { ShowHint("Screen recording", "That window has closed", 3000, RecIndex()); return; }
-                if (window != IntPtr.Zero && Native.IsIconic(window)) WindowCtl.Activate(window);   // a minimised window has nothing to record
-                Directory.CreateDirectory(RecordingsFolder);
-                string name = "Screen Recording " + DateTime.Now.ToString("yyyy-MM-dd 'at' HH.mm.ss", System.Globalization.CultureInfo.InvariantCulture);
-                recOut = System.IO.Path.Combine(RecordingsFolder, name + ".mp4");
-                for (int i = 2; File.Exists(recOut); i++) recOut = System.IO.Path.Combine(RecordingsFolder, name + " (" + i + ").mp4");
-                recReport = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "bontot-rec-" + Guid.NewGuid().ToString("N") + ".txt");
-                string ctl = "Local\\Bontot.Rec." + Guid.NewGuid().ToString("N");
-                recStop = new EventWaitHandle(false, EventResetMode.AutoReset, ctl + ".stop");
-                recPause = new EventWaitHandle(false, EventResetMode.AutoReset, ctl + ".pause");
-                recResume = new EventWaitHandle(false, EventResetMode.AutoReset, ctl + ".resume");
-
-                var args = new List<string> { "--record", "out=" + recOut, "control=" + ctl, "report=" + recReport,
-                    "fps=" + Config.RecFps, "audio=" + (Config.RecSound ? "1" : "0"), "mic=" + (Config.RecMic ? "1" : "0"), "cursor=" + (Config.RecPointer ? "1" : "0") };
-                if (window != IntPtr.Zero) args.Add("window=" + window.ToInt64());
-                else args.Add("point=" + ((mon.Left + mon.Right) / 2) + "," + ((mon.Top + mon.Bottom) / 2));
-                if (crop.HasValue) args.Add("crop=" + crop.Value.X + "," + crop.Value.Y + "," + crop.Value.Width + "," + crop.Value.Height);
-                var psi = new ProcessStartInfo(Config.ExePath, Quote(args)) { UseShellExecute = false, CreateNoWindow = true };
-                recProc = Process.Start(psi);
-                recStarted = DateTime.UtcNow;
-                recPausedFor = TimeSpan.Zero;
-                recPaused = recStopping = recDiscard = false;
-                if (recTimer == null)
-                {
-                    recTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher) { Interval = TimeSpan.FromMilliseconds(500) };
-                    recTimer.Tick += delegate { RecordTick(); };
-                }
-                recTimer.Start();
-                ShowRecordState();
-                tipKey = null;
-                StartAnim();
+                recCams = RecCamera.Find();
+                recMics = AudioNames.Microphones();
+            }
+            catch (Exception ex) { Program.Log(ex); }
+            // a test picture instead of a camera (settings.ini: recCameraDevice=test:pattern), for trying layouts in the dark
+            if (Config.RecCamLink == RecCamera.TestLink) recCams.Insert(0, new CamDevice { Name = "Test pattern", Link = RecCamera.TestLink });
+            recMode = 0; recWin = IntPtr.Zero; recScreen = mon; recAreaSeen = new RECT();
+            recArmed = recAutoStart = recReopen = false;
+            recCamSeen = -1;
+            if (mode == 1 && window != IntPtr.Zero) { recMode = 1; recWin = window; recScreen = MonitorOf(window); }
+            RecLoadLayout();
+            try
+            {
+                rec = new RecSession(Dispatcher);
+                rec.Changed += RecChanged;
+                rec.Tick += RecTick;
+                rec.PreviewChanged += RecPreview;
+                rec.Launch(RecJob(false));
+                rec.WriteLayout(RecEffective());
             }
             catch (Exception ex)
             {
                 Program.Log(ex);
-                EndRecording();
-                ShowHint("Couldn't start recording", ex.Message, 5000, RecIndex());
+                if (rec != null) { try { rec.Dispose(); } catch (Exception) { } rec = null; }
+                ShowHint("Couldn't start the recorder", ex.Message, 5000, RecIndex());
+                return false;
             }
+            RecKeys(true);
+            RecSyncBubble();
+            tipKey = null;
+            return true;
         }
 
-        static string Quote(List<string> args)
+        /// <summary>Everything the recorder needs to know, as the job file's key=value pairs.</summary>
+        Dictionary<string, string> RecJob(bool final)
         {
-            var sb = new System.Text.StringBuilder();
-            foreach (var a in args)
+            var j = new Dictionary<string, string>();
+            j["out"] = final ? NewRecordingFile() : System.IO.Path.Combine(RecordingsFolder, "standby.mp4");
+            j["fps"] = Config.RecFps.ToString(CultureInfo.InvariantCulture);
+            j["quality"] = Config.RecQuality.ToString(CultureInfo.InvariantCulture);
+            j["maxheight"] = Config.RecMaxHeight.ToString(CultureInfo.InvariantCulture);
+            j["hevc"] = Config.RecHevc ? "1" : "0";
+            j["audio"] = Config.RecSound ? "1" : "0";
+            j["mic"] = Config.RecMic ? "1" : "0";
+            j["micid"] = Config.RecMicId ?? "";
+            j["tracks"] = Config.RecTracks ? "1" : "0";
+            j["cursor"] = Config.RecPointer ? "1" : "0";
+            string cam = RecCameraLink();
+            j["camera"] = Config.RecCam && cam != null ? cam : "";
+            j["camheight"] = Config.RecCamHeight.ToString(CultureInfo.InvariantCulture);
+            j["syncms"] = Config.RecSyncMs.ToString(CultureInfo.InvariantCulture);
+            j["layout"] = RecLayoutText.Write(RecEffective());
+            if (recMode == 1 && recWin != IntPtr.Zero) j["window"] = recWin.ToInt64().ToString(CultureInfo.InvariantCulture);
+            else
             {
-                if (sb.Length > 0) sb.Append(' ');
-                string v = a.EndsWith("\\") ? a + "\\" : a;
-                sb.Append('"').Append(v.Replace("\"", "\\\"")).Append('"');
+                j["point"] = ((recScreen.Left + recScreen.Right) / 2) + "," + ((recScreen.Top + recScreen.Bottom) / 2);
+                if (recMode == 2) j["crop"] = recCrop.X + "," + recCrop.Y + "," + recCrop.Width + "," + recCrop.Height;
             }
-            return sb.ToString();
+            return j;
         }
 
-        int RecIndex() { return recTile != null ? tiles.IndexOf(recTile) : -1; }
-
-        void PauseRecording()
+        string NewRecordingFile()
         {
-            if (!Recording || recStopping) return;
-            if (recPaused) { recPausedFor += DateTime.UtcNow - recPausedAt; recPaused = false; recResume.Set(); }
-            else { recPausedAt = DateTime.UtcNow; recPaused = true; recPause.Set(); }
+            Directory.CreateDirectory(RecordingsFolder);
+            string name = Config.RecPrefix + " " + DateTime.Now.ToString("yyyy-MM-dd 'at' HH.mm.ss", CultureInfo.InvariantCulture);
+            string file = System.IO.Path.Combine(RecordingsFolder, name + ".mp4");
+            for (int i = 2; File.Exists(file); i++) file = System.IO.Path.Combine(RecordingsFolder, name + " (" + i + ").mp4");
+            return file;
+        }
+
+        /// <summary>The chosen camera, else the first one; null when there is none.</summary>
+        string RecCameraLink()
+        {
+            if (recCams.Count == 0) return null;
+            foreach (var c in recCams) if (c.Link == Config.RecCamLink) return c.Link;
+            return recCams[0].Link;
+        }
+
+        bool RecHasCamera { get { return Config.RecCam && RecCameraLink() != null; } }
+
+        void RecConfigure()
+        {
+            if (rec == null) return;
+            rec.Configure(RecJob(false));
+            rec.WriteLayout(RecEffective());
+            RecBarSync();
+            RecSyncBubble();
+        }
+
+        void RecChanged()
+        {
+            if (rec == null) return;
+            switch (rec.State)
+            {
+                case RecSession.Phase.Ready:
+                    if (recAutoStart) { recAutoStart = false; RecStart(); }
+                    break;
+                case RecSession.Phase.Recording:
+                    if (recPill != null) recPill.SetPaused(rec.Paused);
+                    break;
+                case RecSession.Phase.Done:
+                    RecFinished();
+                    return;
+            }
+            RecBarSync();
+            ShowRecordState();
+            tipKey = null;
+            StartAnim();
+        }
+
+        void RecTick()
+        {
+            if (rec == null) return;
+            RecStatus st = rec.Status;
+            if (recBar != null)
+            {
+                recBar.Mic.Level(st.MicPeak, Config.RecMic);
+                recBar.Sound.Level(st.SysPeak, Config.RecSound);
+            }
+            if (recPill != null) recPill.Update(rec.Elapsed, st.MicPeak, Config.RecMic, RecStopping);
+            if (st.CamState != recCamSeen)
+            {
+                recCamSeen = st.CamState;
+                if (recBubble != null) recBubble.Picture(rec.Preview, st.CamState);
+                RecBarSync();
+            }
+            // a recorded window may move: the camera follows it
+            RECT a = RecArea();
+            if (a.Left != recAreaSeen.Left || a.Top != recAreaSeen.Top || a.Right != recAreaSeen.Right || a.Bottom != recAreaSeen.Bottom)
+            {
+                recAreaSeen = a;
+                RecSyncBubble();
+            }
+            if (Recording && hot == RecIndex()) tipKey = null;
+            if (Recording) { ShowRecordState(); StartAnim(); }
+        }
+
+        void RecPreview()
+        {
+            if (recBubble != null && rec != null) recBubble.Picture(rec.Preview, rec.Status.CamState);
+        }
+
+        // ================================================================== record, pause, stop
+
+        void RecStart()
+        {
+            if (rec == null || recArmed || rec.State != RecSession.Phase.Ready) return;
+            if (recMode == 1 && (recWin == IntPtr.Zero || !Native.IsWindow(recWin)))
+            {
+                if (recBar != null) recBar.Notice("That window has closed · choose another one", null);
+                else { RecClose(); ShowHint("Screen recording", "That window has closed", 3000, RecIndex()); }
+                return;
+            }
+            Dictionary<string, string> job;
+            try { job = RecJob(true); }
+            catch (Exception ex) { ShowHint("Couldn't start recording", ex.Message, 5000, RecIndex()); return; }
+            recArmed = true;
+            if (recBar != null) { var b = recBar; recBar = null; b.Close(); }
+            if (recMode == 1)
+            {
+                if (Native.IsIconic(recWin)) Native.ShowWindowAsync(recWin, Native.SW_RESTORE);
+                WindowCtl.Activate(recWin);
+            }
+            RecHideDock(Config.RecHideDock);
+            int count = Config.RecCountdown;
+            if (count > 0)
+            {
+                rec.Arm(job, false);
+                recCount = new RecCountdown(RecArea(), count);
+                recCount.Done += delegate { recCount = null; if (rec != null) rec.Go(); };
+                recCount.Begin();
+            }
+            else rec.Arm(job, true);
+            RecShowPill();
+            ShowRecordState();
+            tipKey = null;
+            StartAnim();
+        }
+
+        void RecPause()
+        {
+            if (!Recording || rec.State != RecSession.Phase.Recording) return;
+            rec.SetPaused(!rec.Paused);
+            if (recPill != null) recPill.SetPaused(rec.Paused);
             ShowRecordState();
             tipKey = null;
         }
 
-        void StopRecording(bool discard)
+        void RecStop(bool discard)
         {
-            if (!Recording || recStopping) return;
-            recDiscard = discard;
-            recStopping = true;
-            if (recPaused) { recPausedFor += DateTime.UtcNow - recPausedAt; }
-            try { recStop.Set(); } catch (Exception ex) { Program.Log(ex); }
+            if (rec == null || RecStopping) return;
+            if (recCount != null)
+            {
+                // stopped during the countdown: nothing was recorded yet, back to the bar
+                var c = recCount;
+                recCount = null;
+                c.Stop();
+                recReopen = true;
+                discard = true;
+            }
+            rec.Stop(discard);
+            if (recBubble != null) recBubble.Hide();
             ShowRecordState();
             tipKey = null;
-            if (!fullscreen) { Reveal(); ShowHint("Screen recording", discard ? "Stopping…" : "Saving the video…", 1500, RecIndex()); }
+            if (Recording && !fullscreen) { Reveal(); ShowHint("Screen recording", discard ? "Stopping…" : "Saving the video…", 1500, RecIndex()); }
         }
 
-        void RecordTick()
+        /// <summary>Closes the bar without recording; the recorder ends.</summary>
+        void RecClose()
         {
-            if (!Recording) { recTimer.Stop(); return; }
-            if (!recProc.HasExited) { ShowRecordState(); if (hot == RecIndex()) tipKey = null; StartAnim(); return; }
-            string report = null;
-            try { if (File.Exists(recReport)) report = File.ReadAllText(recReport); } catch (Exception) { }
-            string file = recOut;
-            bool discard = recDiscard;
-            EndRecording();
-            if (report != null && report.StartsWith("saved "))
+            if (rec == null || recArmed) return;
+            rec.Stop(false);
+            RecCloseWindows();
+        }
+
+        void RecFinished()
+        {
+            string result = rec.Result ?? "cancelled";
+            bool discard = rec.Discard, armed = recArmed, reopen = recReopen;
+            try { rec.Dispose(); } catch (Exception) { }
+            rec = null;
+            recArmed = recAutoStart = recReopen = false;
+            RecCloseWindows();
+            RecHideDock(false);
+            RecKeys(false);
+            ShowRecordState();
+            tipKey = null;
+            StartAnim();
+
+            if (result.StartsWith("saved "))
             {
-                string body = report.Substring(6);
-                string[] lines = body.Split('\n');
+                string[] lines = result.Substring(6).Split('\n');
                 string saved = lines[0].Trim();
                 string note = lines.Length > 1 ? lines[1].Trim() : null;
                 if (discard)
@@ -270,54 +502,577 @@ namespace Bontot
                     return;
                 }
                 recLast = saved;
+                if (Config.RecAfter == 1) RecReveal(saved);
+                else if (Config.RecAfter == 2) Open(saved, null, null, null, null, System.IO.Path.GetFileName(saved));
                 if (!fullscreen) Reveal();
-                ShowHint("Saved to Screen Recordings", System.IO.Path.GetFileName(saved) + (note != null ? "\n" + note : " · right-click the item to play it"), 5500, RecIndex());
+                ShowHint("Saved to " + System.IO.Path.GetFileName(RecordingsFolder.TrimEnd('\\')), System.IO.Path.GetFileName(saved) + (note != null ? "\n" + note : " · right-click the item to play it"), 5500, RecIndex());
             }
-            else
+            else if (result.StartsWith("error "))
             {
-                string why = report != null && report.StartsWith("error ") ? report.Substring(6) : "The recorder stopped unexpectedly (details in recorder.log)";
+                string why = result.Substring(6);
                 if (!fullscreen) Reveal();
-                ShowHint("Recording failed", why, 7000, RecIndex());
-                Program.Log("Recording failed: " + why);
+                ShowHint(armed ? "Recording failed" : "The recorder couldn't start", why, 7000, RecIndex());
+                Program.Log("Recording: " + why);
             }
+            else if (reopen) OpenRecBar();
         }
 
-        void EndRecording()
+        void RecCloseWindows()
         {
-            if (recProc != null) { try { recProc.Dispose(); } catch (Exception) { } }
-            recProc = null;
-            foreach (var e in new[] { recStop, recPause, recResume }) if (e != null) { try { e.Dispose(); } catch (Exception) { } }
-            recStop = recPause = recResume = null;
-            try { if (recReport != null && File.Exists(recReport)) File.Delete(recReport); } catch (Exception) { }
-            recReport = null;
-            recPaused = recStopping = false;
-            if (recTimer != null) recTimer.Stop();
-            ShowRecordState();
-            tipKey = null;
-            StartAnim();
+            if (recCount != null) { var c = recCount; recCount = null; c.Stop(); }
+            if (recBar != null) { var b = recBar; recBar = null; try { b.Close(); } catch (Exception) { } }
+            if (recPill != null) { var p = recPill; recPill = null; try { p.Close(); } catch (Exception) { } }
+            if (recBubble != null) { var b = recBubble; recBubble = null; try { b.Close(); } catch (Exception) { } }
+            if (recGuides != null) { var g = recGuides; recGuides = null; try { g.Close(); } catch (Exception) { } }
+        }
+
+        void RecReveal(string file)
+        {
+            Open(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), "/select,\"" + file + "\"", null, null, null, "File Explorer");
         }
 
         /// <summary>Quitting the dock while recording: the video is saved first (up to a few seconds).</summary>
         void FinishRecordingOnExit()
         {
-            if (!Recording) return;
-            try
-            {
-                if (!recStopping) recStop.Set();
-                recProc.WaitForExit(10000);
-            }
-            catch (Exception ex) { Program.Log(ex); }
-            EndRecording();
+            if (rec == null) return;
+            rec.EndNow(Recording ? 10000 : 2000);
+            rec = null;
+            recArmed = false;
+            RecCloseWindows();
+            RecHideDock(false);
         }
 
-        // ---------- choosing a part of the screen ----------
+        /// <summary>The dock (and its blur and media island) out of the video while recording; you still see it.</summary>
+        void RecHideDock(bool on)
+        {
+            if (on == recDockHidden) return;
+            recDockHidden = on;
+            RecGlass.Exclude(hwnd, on);
+            if (backdrop != null) RecGlass.Exclude(backdrop.Handle, on);
+            if (island != null) RecGlass.Exclude(new WindowInteropHelper(island).Handle, on);
+        }
+
+        // ================================================================== hotkeys
+
+        void RecKeys(bool session)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            uint mods = Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_NOREPEAT;
+            if (session)
+            {
+                Native.RegisterHotKey(hwnd, HkPause, mods, 0x50);    // P
+                Native.RegisterHotKey(hwnd, HkCamera, mods, 0x43);   // C
+                for (int i = 0; i < RecPresets.Count; i++) Native.RegisterHotKey(hwnd, HkPreset + i, mods, (uint)(0x31 + i));
+            }
+            else
+            {
+                Native.UnregisterHotKey(hwnd, HkPause);
+                Native.UnregisterHotKey(hwnd, HkCamera);
+                for (int i = 0; i < RecPresets.Count; i++) Native.UnregisterHotKey(hwnd, HkPreset + i);
+            }
+        }
+
+        /// <summary>Ctrl+Alt+R opens the bar, records, and stops; the others work while the bar or a recording is up.</summary>
+        void RecHotkey(int id)
+        {
+            if (id == HkRecord)
+            {
+                if (Recording) RecStop(false);
+                else if (rec != null && rec.State == RecSession.Phase.Ready) RecStart();
+                else if (rec == null) OpenRecBar();
+                return;
+            }
+            if (rec == null) return;
+            if (id == HkPause) RecPause();
+            else if (id == HkCamera) RecToggleCamera();
+            else if (id >= HkPreset && id < HkPreset + RecPresets.Count) RecApplyPreset(id - HkPreset);
+        }
+
+        void RecToggleCamera()
+        {
+            Config.RecCam = !Config.RecCam;
+            Config.SaveSettings();
+            RecConfigure();
+        }
+
+        // ================================================================== the layout
+
+        static uint AccentArgb { get { Color c = Glyphs.Accent; return 0xFF000000u | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B; } }
+
+        void RecLoadLayout()
+        {
+            float a = RecAspect();
+            RecLayout l;
+            if (!RecLayoutText.TryRead(Config.RecLayout, out l))
+                l = RecPresets.Make(RecPresets.Bubble, a, true, RecBorder.Subtle, true, AccentArgb, RecPresets.DefaultBackground);
+            recLayout = RecLayoutText.Adapt(l, a);
+        }
+
+        /// <summary>The layout the video gets: without a camera the screen fills the video and the camera fades
+        /// out where it was (so turning it back on brings it back in the same place).</summary>
+        RecLayout RecEffective()
+        {
+            if (RecHasCamera) return recLayout;
+            RecLayout l = RecPresets.Make(RecPresets.Screen, recLayout.Aspect, true, RecBorder.Subtle, true, AccentArgb, recLayout.Background);
+            l.Camera = recLayout.Camera;
+            l.Camera.Opacity = 0;
+            l.Preset = recLayout.Preset;
+            return l;
+        }
+
+        /// <summary>A layout change from anywhere (bubble, menu, hotkey). Saved when the change is finished.</summary>
+        void RecSetLayout(RecLayout l, bool dragging)
+        {
+            recLayout = l;
+            if (rec != null) rec.WriteLayout(RecEffective());
+            if (!dragging)
+            {
+                RecLayout keep = l;
+                keep.Fast = 0;
+                Config.RecLayout = RecLayoutText.Write(keep);
+                Config.SaveSettings();
+                RecBarSync();
+                RecSyncBubble();
+            }
+        }
+
+        void RecApplyPreset(int preset)
+        {
+            RecLayer c = recLayout.Camera;
+            RecLayout l = RecPresets.Make(preset, RecAspect(), c.Mirror != 0, RecBorder.Of(c), c.Shadow > 0.01f, AccentArgb, recLayout.Background);
+            if (preset != RecPresets.Screen && !Config.RecCam && RecCameraLink() != null)
+            {
+                Config.RecCam = true;   // a layout with a camera turns the camera on
+                Config.SaveSettings();
+                recLayout = l;
+                RecConfigure();
+            }
+            RecSetLayout(l, false);
+        }
+
+        float RecAspect()
+        {
+            RECT a = RecArea();
+            int w = a.Right - a.Left, h = a.Bottom - a.Top;
+            return w > 0 && h > 0 ? (float)w / h : 16f / 9f;
+        }
+
+        // ================================================================== what is recorded, and where it is
+
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmRect(IntPtr h, int attr, out RECT r, int size);
+
+        /// <summary>The recorded area on screen, in physical pixels.</summary>
+        RECT RecArea()
+        {
+            RECT r = recScreen;
+            if (recMode == 1 && recWin != IntPtr.Zero)
+            {
+                RECT w;
+                if (DwmRect(recWin, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out w, Marshal.SizeOf(typeof(RECT))) == 0 && w.Right > w.Left) return w;
+                if (Native.GetWindowRect(recWin, out w)) return w;
+            }
+            else if (recMode == 2)
+            {
+                r.Left = recScreen.Left + recCrop.X; r.Top = recScreen.Top + recCrop.Y;
+                r.Right = r.Left + recCrop.Width; r.Bottom = r.Top + recCrop.Height;
+            }
+            return r;
+        }
+
+        static RECT MonitorOf(IntPtr window)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            Native.GetMonitorInfo(Native.MonitorFromWindow(window, Native.MONITOR_DEFAULTTONEAREST), ref mi);
+            return mi.rcMonitor;
+        }
+
+        static RECT WorkAreaOf(RECT screen)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            var p = new POINT { X = (screen.Left + screen.Right) / 2, Y = (screen.Top + screen.Bottom) / 2 };
+            if (!Native.GetMonitorInfo(Native.MonitorFromPoint(p, Native.MONITOR_DEFAULTTONEAREST), ref mi)) return screen;
+            return mi.rcWork;
+        }
+
+        /// <summary>The bar's spot: centred low on the recorded screen, clear of the dock when it sits at the bottom.</summary>
+        Rect BarAnchor()
+        {
+            RECT w = WorkAreaOf(recScreen);
+            double lift = (side == Side.Bottom && recScreen.Left == mon.Left && recScreen.Top == mon.Top ? 104 : 28) * dpi;
+            return new Rect((w.Left + w.Right) / 2.0, Math.Min(w.Bottom, mon.Bottom) - lift, 0, 0);
+        }
+
+        Rect PillAnchor()
+        {
+            RECT w = WorkAreaOf(recScreen);
+            double drop = (side == Side.Top && recScreen.Left == mon.Left && recScreen.Top == mon.Top ? 96 : 6) * dpi;
+            return new Rect((w.Left + w.Right) / 2.0, w.Top + drop, 0, 0);
+        }
+
+        void RecSetTarget(int mode, IntPtr window)
+        {
+            recMode = mode;
+            recWin = window;
+            if (mode == 1 && window != IntPtr.Zero)
+            {
+                recScreen = MonitorOf(window);
+                if (Native.IsIconic(window)) Native.ShowWindowAsync(window, Native.SW_RESTORE);
+                WindowCtl.Activate(window);
+            }
+            else if (mode == 0) recScreen = mon;
+            RecTargetChanged();
+            if (recBar != null) { recBar.Notice(null, null); recBar.Place(); recBar.Activate(); }
+        }
+
+        /// <summary>A new target has a new shape: the layout is refitted (a circle stays round), the recorder told.</summary>
+        void RecTargetChanged()
+        {
+            recLayout = RecLayoutText.Adapt(recLayout, RecAspect());
+            recAreaSeen = new RECT();
+            RecConfigure();
+        }
+
+        // ================================================================== the camera on screen
+
+        void RecSyncBubble()
+        {
+            RecLayout eff = RecEffective();
+            bool want = rec != null && !RecStopping && RecHasCamera && RecGeometry.OverlayFits(eff);
+            RECT a = RecArea();
+            if (a.Right - a.Left < 64 || a.Bottom - a.Top < 64) want = false;
+            if (!want)
+            {
+                if (recBubble != null && recBubble.IsVisible) recBubble.Hide();
+                return;
+            }
+            if (recGuides == null) recGuides = new RecGuides();
+            if (recBubble == null)
+            {
+                recBubble = new RecBubble(recGuides);
+                recBubble.Area = RecArea;
+                recBubble.Get = delegate { return recLayout; };
+                recBubble.Set = RecSetLayout;
+                recBubble.Show();
+                recBubble.Picture(rec.Preview, rec.Status.CamState);
+            }
+            else if (!recBubble.IsVisible) recBubble.Show();
+            recBubble.Refresh();
+            if (recBar != null) Native.SetWindowPos(recBar.Hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+        }
+
+        // ================================================================== the bar's look and menus
+
+        void RecBarSync()
+        {
+            if (recBar == null || rec == null) return;
+            recBar.Screen.Selected = recMode == 0;
+            recBar.Window.Selected = recMode == 1;
+            recBar.Area.Selected = recMode == 2;
+            bool cam = RecHasCamera;
+            recBar.Camera.Text = recCams.Count == 0 ? "No camera" : cam ? "Camera" : "Camera off";
+            recBar.Camera.SetIcon(delegate(Brush b) { return RecIcons.Camera(b, !cam); });
+            recBar.Camera.Selected = cam;
+            recBar.Mic.Text = Config.RecMic ? "Microphone" : "Mic off";
+            recBar.Mic.SetIcon(delegate(Brush b) { return RecIcons.Mic(b, !Config.RecMic); });
+            recBar.Mic.Selected = Config.RecMic;
+            recBar.Sound.Text = Config.RecSound ? "Sound" : "Sound off";
+            recBar.Sound.SetIcon(delegate(Brush b) { return RecIcons.Speaker(b, !Config.RecSound); });
+            recBar.Sound.Selected = Config.RecSound;
+            recBar.Layout.Text = recLayout.Preset >= 0 && recLayout.Preset < RecPresets.Count ? RecPresets.Names[recLayout.Preset] : "Custom";
+            recBar.Layout.IsEnabled = cam;
+            bool ready = rec.State == RecSession.Phase.Ready;
+            recBar.SetReady(ready, ready ? "Record" : "Starting…");
+            // the camera's trouble, said plainly
+            int cs = rec.Status.CamState;
+            string why = cam && cs != RecCamState.Live && cs != RecCamState.Starting && cs != RecCamState.Off ? RecCamState.Describe(cs) : null;
+            if (why != null) recBar.Notice(why, cs == RecCamState.Denied ? "Privacy settings" : null);
+            else if (recMode != 1 || (recWin != IntPtr.Zero && Native.IsWindow(recWin))) recBar.Notice(null, null);
+        }
+
+        /// <summary>A menu for the bar or the pill. While recording it is kept out of the video as well.</summary>
+        ContextMenu RecMenu(FrameworkElement anchor)
+        {
+            var m = new ContextMenu { PlacementTarget = anchor, Placement = PlacementMode.Top, VerticalOffset = -6 };
+            m.Opened += delegate
+            {
+                var src = PresentationSource.FromVisual(m) as HwndSource;
+                if (src != null) RecGlass.Exclude(src.Handle, true);
+            };
+            return m;
+        }
+
+        MenuItem RecItem(ContextMenu m, ItemsControl parent, string header, string gesture, bool check, Action act)
+        {
+            var mi = new MenuItem { Header = header, InputGestureText = gesture ?? "", IsChecked = check };
+            if (act == null) mi.IsEnabled = false;
+            else mi.Click += delegate
+            {
+                m.IsOpen = false;
+                try { act(); }
+                catch (Exception ex) { Program.Log(ex); }
+            };
+            parent.Items.Add(mi);
+            return mi;
+        }
+
+        static void Open(ContextMenu m) { if (m.Items.Count > 0) m.IsOpen = true; }
+
+        void WindowMenu(FrameworkElement anchor)
+        {
+            var m = RecMenu(anchor);
+            foreach (var w in RecWindowsList())
+            {
+                IntPtr h = w.Item1;
+                var mi = RecItem(m, m, Shorten(w.Item2, 60), Native.IsIconic(h) ? "minimized" : null, recMode == 1 && recWin == h, delegate { RecSetTarget(1, h); });
+                if (w.Item3 != null) mi.Icon = new Image { Source = w.Item3, Width = 16, Height = 16 };
+            }
+            if (m.Items.Count == 0) RecItem(m, m, "No windows to record", null, false, null);
+            Open(m);
+        }
+
+        void CameraMenu(FrameworkElement anchor)
+        {
+            var m = RecMenu(anchor);
+            RecItem(m, m, "No camera", "Ctrl+Alt+C", !Config.RecCam, delegate { if (Config.RecCam) RecToggleCamera(); });
+            string current = RecCameraLink();
+            foreach (var c in recCams)
+            {
+                string link = c.Link;
+                RecItem(m, m, c.Name, null, Config.RecCam && link == current, delegate
+                {
+                    Config.RecCamLink = link;
+                    Config.RecCam = true;
+                    Config.SaveSettings();
+                    RecConfigure();
+                });
+            }
+            if (recCams.Count == 0) RecItem(m, m, "No camera is connected", null, false, null);
+            if (RecHasCamera)
+            {
+                m.Items.Add(new Separator());
+                RecLayer cam = recLayout.Camera;
+                RecItem(m, m, "Mirror", null, cam.Mirror != 0, delegate { RecLayout l = recLayout; l.Camera.Mirror = l.Camera.Mirror != 0 ? 0 : 1; RecSetLayout(l, false); });
+                var shape = new MenuItem { Header = "Shape" };
+                foreach (int s in new[] { RecShape.Circle, RecShape.Rounded, RecShape.Rect })
+                {
+                    int sh = s;
+                    RecItem(m, shape, RecShape.Name(s), null, cam.Shape == s, delegate
+                    {
+                        RecLayout l = recLayout;
+                        RECT a = RecArea();
+                        RecLayerStyle.SetShape(ref l.Camera, sh, Math.Max(1, a.Right - a.Left), Math.Max(1, a.Bottom - a.Top));
+                        l.Preset = RecPresets.Custom;
+                        RecSetLayout(l, false);
+                    });
+                }
+                m.Items.Add(shape);
+                var size = new MenuItem { Header = "Size" };
+                string[] names = { "Small", "Medium", "Large" };
+                float[] heights = { 0.2f, 0.28f, 0.38f };
+                for (int i = 0; i < 3; i++)
+                {
+                    float hh = heights[i];
+                    RecItem(m, size, names[i], null, Math.Abs(cam.H - hh) < 0.02f, delegate { RecResizeCamera(hh); });
+                }
+                m.Items.Add(size);
+                var border = new MenuItem { Header = "Border" };
+                string[] bn = { "None", "Subtle", "Accent colour" };
+                for (int i = 0; i < 3; i++)
+                {
+                    int style = i;
+                    RecItem(m, border, bn[i], null, RecBorder.Of(cam) == i, delegate
+                    {
+                        RecLayout l = recLayout;
+                        l.Camera.Border = RecBorder.Width(style);
+                        l.Camera.BorderColor = RecBorder.Color(style, AccentArgb);
+                        RecSetLayout(l, false);
+                    });
+                }
+                m.Items.Add(border);
+                RecItem(m, m, "Shadow", null, cam.Shadow > 0.01f, delegate { RecLayout l = recLayout; l.Camera.Shadow = l.Camera.Shadow > 0.01f ? 0 : 1; RecSetLayout(l, false); });
+                RecItem(m, m, "Reset framing", null, cam.Zoom > 1.01f || Math.Abs(cam.PanX - 0.5f) > 0.01f || Math.Abs(cam.PanY - 0.5f) > 0.01f, delegate
+                {
+                    RecLayout l = recLayout;
+                    l.Camera.Zoom = 1; l.Camera.PanX = 0.5f; l.Camera.PanY = 0.5f;
+                    RecSetLayout(l, false);
+                });
+            }
+            m.Items.Add(new Separator());
+            RecItem(m, m, "Camera settings…", null, false, delegate { OpenSettings("record"); });
+            Open(m);
+        }
+
+        /// <summary>A new camera height (as a part of the video's height), keeping the corner it is nearest to.</summary>
+        void RecResizeCamera(float h)
+        {
+            RecLayout l = recLayout;
+            RecLayer c = l.Camera;
+            float a = Math.Max(0.2f, l.Aspect);
+            float pxW = c.W * a, pxH = c.H;                 // in video heights
+            float k = pxH > 0 ? pxW / pxH : 1;
+            float nh = h, nw = h * k / a;
+            bool right = c.X + c.W / 2 > 0.5f, bottom = c.Y + c.H / 2 > 0.5f;
+            float nx = right ? c.X + c.W - nw : c.X, ny = bottom ? c.Y + c.H - nh : c.Y;
+            c.X = Math.Max(0, Math.Min(1 - nw, nx)); c.Y = Math.Max(0, Math.Min(1 - nh, ny));
+            c.W = nw; c.H = nh;
+            l.Camera = c;
+            l.Preset = RecPresets.Custom;
+            RecSetLayout(l, false);
+        }
+
+        void MicMenu(FrameworkElement anchor)
+        {
+            var m = RecMenu(anchor);
+            RecItem(m, m, "No microphone", null, !Config.RecMic, delegate { Config.RecMic = false; Config.SaveSettings(); RecConfigure(); });
+            bool known = false;
+            foreach (var d in recMics) if (d.Link == Config.RecMicId) known = true;
+            for (int i = 0; i < recMics.Count; i++)
+            {
+                var d = recMics[i];
+                string id = d.Link;
+                bool chosen = Config.RecMic && (known ? id == Config.RecMicId : i == 0);
+                RecItem(m, m, d.Name + (i == 0 ? " (default)" : ""), null, chosen, delegate
+                {
+                    Config.RecMicId = i0(id);
+                    Config.RecMic = true;
+                    Config.SaveSettings();
+                    RecConfigure();
+                });
+            }
+            if (recMics.Count == 0) RecItem(m, m, "No microphone is connected", null, false, null);
+            Open(m);
+        }
+
+        string i0(string id) { return recMics.Count > 0 && recMics[0].Link == id ? "" : id; }   // the default stays "default"
+
+        void LayoutMenu(FrameworkElement anchor, bool recording)
+        {
+            var m = RecMenu(anchor);
+            for (int i = 0; i < RecPresets.Count; i++)
+            {
+                int p = i;
+                var mi = RecItem(m, m, RecPresets.Names[i], "Ctrl+Alt+" + (i + 1), recLayout.Preset == i, delegate { RecApplyPreset(p); });
+                mi.ToolTip = RecPresets.Hints[i];
+            }
+            m.Items.Add(new Separator());
+            for (int i = 0; i < Config.RecCustom.Length; i++)
+            {
+                int slot = i;
+                RecLayout saved;
+                bool has = RecLayoutText.TryRead(Config.RecCustom[i], out saved);
+                RecItem(m, m, "Custom " + (i + 1), null, false, !has ? null : (Action)delegate
+                {
+                    RecLayout l;
+                    if (!RecLayoutText.TryRead(Config.RecCustom[slot], out l)) return;
+                    l = RecLayoutText.Adapt(l, RecAspect());
+                    l.Preset = RecPresets.Custom;
+                    if (!Config.RecCam && RecCameraLink() != null) { Config.RecCam = true; Config.SaveSettings(); recLayout = l; RecConfigure(); }
+                    RecSetLayout(l, false);
+                });
+            }
+            if (!recording)
+            {
+                var save = new MenuItem { Header = "Save this layout as" };
+                for (int i = 0; i < Config.RecCustom.Length; i++)
+                {
+                    int slot = i;
+                    RecItem(m, save, "Custom " + (i + 1), string.IsNullOrEmpty(Config.RecCustom[i]) ? "empty" : "replace", false, delegate
+                    {
+                        RecLayout keep = recLayout;
+                        keep.Fast = 0;
+                        Config.RecCustom[slot] = RecLayoutText.Write(keep);
+                        Config.SaveSettings();
+                    });
+                }
+                m.Items.Add(save);
+                var bg = new MenuItem { Header = "Background" };
+                string[] names = { "Midnight", "Black", "Graphite", "Accent", "White" };
+                uint[] colors = { RecPresets.DefaultBackground, 0xFF000000, 0xFF2A2D34, 0xFF000000 | (AccentArgb & 0xFFFFFF), 0xFFF4F5F7 };
+                for (int i = 0; i < names.Length; i++)
+                {
+                    uint c = colors[i];
+                    RecItem(m, bg, names[i], null, recLayout.Background == c, delegate { RecLayout l = recLayout; l.Background = c; RecSetLayout(l, false); });
+                }
+                bg.ToolTip = "Shows around the screen in Split, and wherever nothing covers the video";
+                m.Items.Add(bg);
+            }
+            Open(m);
+        }
+
+        void MoreMenu(FrameworkElement anchor)
+        {
+            var m = RecMenu(anchor);
+            RecItem(m, m, "Show the pointer", null, Config.RecPointer, delegate { Config.RecPointer = !Config.RecPointer; Config.SaveSettings(); RecConfigure(); });
+            var rate = new MenuItem { Header = "Frame rate" };
+            foreach (int fps in new[] { 30, 60 })
+            {
+                int f = fps;
+                RecItem(m, rate, fps + " fps" + (fps == 30 ? " · smaller files" : " · smoother"), null, Config.RecFps == fps, delegate { Config.RecFps = f; Config.SaveSettings(); RecConfigure(); });
+            }
+            m.Items.Add(rate);
+            var count = new MenuItem { Header = "Countdown" };
+            foreach (int s in new[] { 0, 3, 5, 10 })
+            {
+                int sec = s;
+                RecItem(m, count, s == 0 ? "None" : s + " seconds", null, Config.RecCountdown == s, delegate { Config.RecCountdown = sec; Config.SaveSettings(); });
+            }
+            m.Items.Add(count);
+            RecItem(m, m, "Keep the dock out of the video", null, Config.RecHideDock, delegate { Config.RecHideDock = !Config.RecHideDock; Config.SaveSettings(); });
+            RecItem(m, m, "Separate sound tracks", null, Config.RecTracks, delegate { Config.RecTracks = !Config.RecTracks; Config.SaveSettings(); RecConfigure(); })
+                .ToolTip = "Also puts the computer's sound and the microphone on tracks of their own, for editing";
+            m.Items.Add(new Separator());
+            RecItem(m, m, "Open Screen Recordings folder", null, false, delegate
+            {
+                try { Directory.CreateDirectory(RecordingsFolder); } catch (Exception) { }
+                ShellOpen(RecordingsFolder, null);
+            });
+            RecItem(m, m, "Recording settings…", null, false, delegate { OpenSettings("record"); });
+            Open(m);
+        }
+
+        // ================================================================== while recording
+
+        void RecShowPill()
+        {
+            if (recPill != null) return;
+            recPill = new RecPill();
+            recPill.Anchor = PillAnchor;
+            recPill.PauseClicked = RecPause;
+            recPill.StopClicked = delegate { RecStop(false); };
+            recPill.LayoutClicked = delegate { if (recPill != null && RecHasCamera) LayoutMenu(recPill, true); };
+            recPill.Show();
+        }
+
+        /// <summary>The settings page changed something: an open bar or a running recorder picks it up.</summary>
+        internal void RecSettingsChanged()
+        {
+            if (rec == null) return;
+            if (!Recording) RecConfigure();
+            else RecBarSync();
+        }
+
+        // ================================================================== choosing a part of the screen
 
         void PickRegion()
         {
             try
             {
-                var picker = new RegionPicker(mon, dpi);
-                picker.Done += delegate(Int32Rect? r) { if (r.HasValue) StartRecordingSoon(IntPtr.Zero, r); };
+                RECT screen = recBar != null ? recScreen : mon;
+                if (recBar != null) recBar.Hide();
+                if (recBubble != null) recBubble.Hide();
+                var picker = new RegionPicker(screen, dpi);
+                picker.Done += delegate(Int32Rect? r)
+                {
+                    if (recBar != null) { recBar.Show(); recBar.Activate(); }
+                    if (rec == null) return;
+                    if (r.HasValue)
+                    {
+                        recScreen = screen;
+                        recCrop = r.Value;
+                        RecSetTarget(2, IntPtr.Zero);
+                    }
+                    else RecSyncBubble();
+                };
                 picker.Show();
                 picker.Activate();
             }
