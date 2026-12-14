@@ -1,0 +1,52 @@
+name: Bug report
+description: Something in Bontot does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Settings > ...
+        2. Click ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Run `winver` and copy the version and build, for example "Windows 11 24H2 (26100.2314)".
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Bontot version or commit
+      description: Right-click Bontot.exe > Properties > Details, or the commit you built from.
+  - type: dropdown
+    id: admin
+    attributes:
+      label: Is "Work above admin apps" on?
+      options:
+        - "No"
+        - "Yes"
+        - "I don't know"
+  - type: textarea
+    id: log
+    attributes:
+      label: error.log
+      description: New lines at the end of `%APPDATA%\Bontot\error.log`, if there are any.
+      render: text
+  - type: textarea
+    id: media
+    attributes:
+      label: Screenshots or a recording
+      description: Optional, but they help a lot for problems you can see.

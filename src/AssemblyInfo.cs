@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("Bontot dock")]
 [assembly: AssemblyProduct("Bontot")]
 [assembly: AssemblyCompany("Bontot")]
-[assembly: AssemblyCopyright("© 2026")]
+[assembly: AssemblyCopyright("© 2026 Alfred Sahala Nainggolan. MIT License.")]
 [assembly: AssemblyVersion("1.4.0.0")]
 [assembly: AssemblyFileVersion("1.4.0.0")]
 [assembly: AssemblyInformationalVersion("1.4.0")]

@@ -1,3 +1,9 @@
 # build output (recreate with build.ps1)
 bin/
 *.old.exe
+
+# editor and OS files
+.vs/
+.vscode/
+*.user
+Thumbs.db
